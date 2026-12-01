@@ -506,7 +506,7 @@ private:
                     ESP_LOGI(TAG, "动作 %d 执行完成", params.action_type);
                 }
 
-                vTaskDelay(pdMS_TO_TICKS(20));
+                vTaskDelay(pdMS_TO_TICKS(300));
             }
         }
     }
