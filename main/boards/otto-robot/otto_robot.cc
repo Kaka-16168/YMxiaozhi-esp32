@@ -73,7 +73,7 @@ void OttoController_BootHomeSequence(void);
 void OttoController_GentleWave(void);
 // 软关机前：等动作收尾 + 6 个舵机逐位错峰归位（阻塞，返回时已全部复位）
 void OttoController_HomeBeforeSleep(void);
-// 软关机：舵机归位后彻底下电（保持电流归零）
+// 软关机：舵机归位后停在中位进入待机（保持 LEDC 通道，唤醒直接可用）
 void OttoController_Sleep(void);
 // 唤醒：舵机重新上电并慢速归位
 void OttoController_Wakeup(void);
@@ -113,6 +113,12 @@ private:
     // 关机序列（归位 → 关屏 → 下电）是否正在跑。用于挡住模型连说两次"关机"
     // 导致起两个任务同时抢舵机。默认成员初始化，不进初始化列表。
     bool shutdown_in_progress_ = false;
+    // 【修复】关机后的唤醒抑制窗口（毫秒）。
+    // 关机时框架还在 speaking 说"再见啦~"，回话结束后会有一次
+    // speaking -> listening 的状态跳变。上一版用 prev != cur 判"活跃态"，
+    // 把这次回落当成了语音唤醒，于是"说关机 → 屏幕黑了 → 1.4 秒后自动亮回来"。
+    // 抑制期内一律不处理状态跳变。默认成员初始化，不进初始化列表。
+    int wake_suppress_ms_ = 0;
 
     // ======== 开机阶段 ========
     // kBootEarly   构造期：只起屏幕，背光亮起就返回，不碰任何慢外设
@@ -517,18 +523,23 @@ private:
     // 完全没接上 —— 所以"说关机 → 喊卡卡"时框架进了 listening，但
     // screen_off_ 仍是 true、背光仍是 0，表现就是"有回应却一直黑屏"。
     //
-    // 这里用低频轮询兜住：只要状态【刚进入】活跃态（Listening /
-    // Connecting / Speaking），分两种情形：
-    //   ① 黑屏态（screen_off_ 或 backlight_dimmed_）→ 调
-    //      WakeUpFromSoftShutdown() 强制亮屏、恢复舵机 —— 本次修复的核心
-    //   ② 已亮屏但无 IP（断网）→ 屏幕写「网络未连接」
+    // 这里用低频轮询兜住，但判据必须严格：
+    //   【真唤醒】= 从待机 Idle 跳到活跃态（Listening / Connecting / Speaking）
+    // 上一版写成 prev != cur，结果关机回话结束的 speaking -> listening
+    // 也被当成唤醒，把刚关掉的屏幕又点亮（日志 231453 黑屏 → 232863 误判）。
+    // 断网时框架会在 Connecting 里反复重连，那些跳变 prev 不是 Idle，
+    // 自然被排除，不会把黑屏自己点亮。
+    //
+    // 再加一道 wake_suppress_ms_ 抑制窗口：关机开始后 6 秒内一律不处理
+    // 状态跳变，覆盖"再见啦~"回话、goodbye、WiFi 省电切换那一串回落。
+    //
+    // ① 黑屏态被真唤醒 → WakeUpFromSoftShutdown() 强制亮屏 + 恢复舵机
+    // ② 断网 → 【只打日志，不写屏幕】。写 "system" 会覆盖掉框架的
+    //    配网/激活提示（激活码、连 WiFi 引导），这正是"激活没有跳转页面"
+    //    的板级干扰源。
     //
     // 全程不播音效：内置 OGG 是欢迎语 / 配网提示等人声，既不搭场景，
-    // 无 AEC 时还会被麦克风回采让模型接话。反馈全靠屏幕与亮屏。
-    // 用 prev != cur 判「刚进入」而不是 prev==Idle：断网时框架会在
-    // Connecting 里反复重连，若只看"非 Idle 就亮"会把黑屏自己点亮。
-    // 唤醒词识别跑在芯片本地不依赖网络；但断网下无法对话是服务端架构
-    // 决定的，这里变不出离线聊天。
+    // 无 AEC 时还会被麦克风回采让模型接话。反馈全靠亮屏与表情。
     // ============================================================
     static void WakeWordFeedbackTask(void* arg) {
         auto* self = static_cast<OttoRobot*>(arg);
@@ -538,12 +549,28 @@ private:
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(200));
             cooldown_ms = cooldown_ms > 200 ? cooldown_ms - 200 : 0;
+            if (self->wake_suppress_ms_ > 0) {
+                self->wake_suppress_ms_ =
+                    self->wake_suppress_ms_ > 200 ? self->wake_suppress_ms_ - 200 : 0;
+            }
+
             auto cur = Application::GetInstance().GetDeviceState();
-            const bool entered_active =
+            // 【真唤醒】= 从【非活跃态】进入【活跃态】。
+            // 关键：speaking -> listening（关机回话结束）两边都是活跃态，
+            // 不算唤醒 —— 这正是上一版"黑屏后自动亮回来"的误判来源。
+            // 写成"是否活跃"的布尔组合，不依赖 kDeviceStateIdle 等具体
+            // 枚举值，换固件版本也不会编译失败。
+            const bool prev_active =
+                (prev == kDeviceStateListening || prev == kDeviceStateConnecting ||
+                 prev == kDeviceStateSpeaking);
+            const bool cur_active =
                 (cur == kDeviceStateListening || cur == kDeviceStateConnecting ||
-                 cur == kDeviceStateSpeaking) && (prev != cur);
-            prev = cur;
-            if (!entered_active || cooldown_ms > 0) continue;
+                 cur == kDeviceStateSpeaking);
+            const bool real_wake = cur_active && !prev_active;
+            prev = cur;   // 抑制期内也要更新，否则解禁瞬间会拿旧状态误判
+
+            if (self->wake_suppress_ms_ > 0) continue;   // 关机静默窗口
+            if (!real_wake || cooldown_ms > 0) continue;
             cooldown_ms = 3000;   // 3 秒冷却，防一次唤醒连续触发多轮
 
             // 归位期间喊唤醒词：取消关机，别让屏幕在归位完成后又被关掉
@@ -553,19 +580,15 @@ private:
             }
 
             if (self->screen_off_ || self->backlight_dimmed_) {
-                // ① 软关机黑屏态被语音唤醒：亮屏 + 舵机重新上电 + 本地提示音
-                //    两个标志取或：框架可能已把 screen_off_ 清成 false，
-                //    但 backlight_dimmed_ 仍为 true，只认前者会漏掉黑屏。
+                // 两个标志取或：框架可能已把 screen_off_ 清成 false，
+                // 但 backlight_dimmed_ 仍为 true，只认前者会漏掉黑屏。
                 ESP_LOGI(TAG, "语音唤醒命中（软关机黑屏态）：强制亮屏并恢复舵机");
                 self->WakeUpFromSoftShutdown();
                 continue;
             }
-            // ② 没关机但网络不通：屏幕写明原因，不播音效（保持静音一致）
+            // ② 没关机但网络不通：只记日志，绝不动 "system" 文字
             if (WifiManager::GetInstance().GetIpAddress().empty()) {
-                ESP_LOGW(TAG, "唤醒词已命中，但当前无网络：仅在屏幕提示");
-                if (self->display_ != nullptr) {
-                    self->display_->SetChatMessage("system", "网络未连接");
-                }
+                ESP_LOGW(TAG, "唤醒词已命中，但当前无网络（不写屏幕，避免覆盖配网/激活提示）");
             }
         }
     }
@@ -813,7 +836,7 @@ private:
         }
         // 【修复2】等正在播报的那一轮真正退出，再往下走。
         // 标志已经置 false，播报任务会在 700ms 延时后自行结束；这里最多等 1.2 秒。
-        // 不等的话，关机任务紧接着就 DetachServos 下电，而播报任务还在
+        // 不等的话，关机任务紧接着就进入待机，而播报任务还在
         // 队列里塞招手动作 —— 唤醒后这些积压动作会突然一起冒出来。
         // 【修复】第 3 轮播完时是【播报任务自己】调进来的，若这里也去等
         // alarm_tick_task_ 退出，就是"任务等自己"，必然白等 1.2 秒再打一条
@@ -923,11 +946,11 @@ private:
                 return ReturnValue("");   // 空返回：不让模型复述，避免多出一句"好的，我的朋友"
             });
 
-        // 2. 关机：先逐位归位（保持亮屏）→ 关屏 → 下电，仅保留语音唤醒
+        // 2. 关机：先逐位归位（保持亮屏）→ 关屏 → 待机，仅保留语音唤醒
         mcp_server.AddTool(
             "self.Shutdown",
             "关闭机器人。先让 6 个舵机逐个归位复位（期间屏幕保持亮起并显示“正在归位...”），"
-            "归位完成后才关屏并彻底断电省电（不播语音、不要复述内容），"
+            "归位完成后才关屏并让舵机停在中位待机（不播语音、不要复述内容），"
             "只保留语音唤醒，叫一声“卡卡”就能重新开机亮屏。",
             PropertyList(),
             [this](const PropertyList& properties) -> ReturnValue {
@@ -939,16 +962,17 @@ private:
     }
 
     // ============================================================
-    // 【优化 3】软关机：逐位归位 → 关屏 → 下电，只留语音唤醒
+    // 【优化 3】软关机：逐位归位 → 关屏 → 待机，只留语音唤醒
     // MCU 与 I2S 麦克风全程不停，所以唤醒词随时可用；
-    // 真正省下来的是舵机保持电流（detach 后归零）和屏幕背光功耗。
+    // 主要省下的是屏幕背光功耗。舵机停在中位（空载保持电流很小），
+    // 【不 detach】：避免唤醒时重复 attach 触发 ledc 通道冲突、舵机不出力。
     //
     // 【关机修复】顺序原先是反的：EnterSoftShutdown() 同步就把背光调 0，
-    // 后台任务 600ms 后直接 DetachServos()，舵机停在最后一个动作的任意姿态
-    // 被断电 —— 用户看到的就是"还没逐个复位就关了屏幕"。
-    // 现在严格三段：亮屏显示"正在归位..." → 逐舵机错峰归位（阻塞）→ 关屏 → 下电。
+    // 后台任务 600ms 后直接收尾，舵机停在最后一个动作的任意姿态
+    // —— 用户看到的就是"还没逐个复位就关了屏幕"。
+    // 现在严格三段：亮屏显示"正在归位..." → 逐舵机错峰归位（阻塞）→ 关屏 → 待机。
     // ============================================================
-    // 关机下电任务入口（static：符合 TaskFunction_t 的 C 签名）
+    // 关机任务入口（static：符合 TaskFunction_t 的 C 签名）
     static void ShutdownPowerDownTask(void* arg) {
         // 自删 Guard：任何提前 return 的路径都会被析构函数 vTaskDelete(NULL)，不会漏
         struct Guard {
@@ -961,7 +985,7 @@ private:
         }
         // 等关机回话播完再动舵机，声音不会被舵机电流噪声盖住
         vTaskDelay(pdMS_TO_TICKS(600));
-        // 下电前再兜一次闹钟：这 600ms 里可能正好轮到下一轮播报，
+        // 进入待机前再兜一次闹钟：这 600ms 里可能正好轮到下一轮播报，
         // 若不拦住，会出现"已关机但舵机又抬手招了一下"。
         self->StopAlarmSequence(false);
 
@@ -969,9 +993,9 @@ private:
         //    这段时间屏幕一直亮着，用户能完整看到归位过程。
         OttoController_HomeBeforeSleep();
 
-        // 归位期间用户可能喊了唤醒词把关机取消，此时不要再关屏下电
+        // 归位期间用户可能喊了唤醒词把关机取消，此时不要再关屏
         if (!self->shutdown_in_progress_) {
-            ESP_LOGW(TAG, "关机序列在归位期间被唤醒取消：保持亮屏，舵机不下电");
+            ESP_LOGW(TAG, "关机序列在归位期间被唤醒取消：保持亮屏，舵机不进待机");
             return;
         }
 
@@ -979,10 +1003,16 @@ private:
         self->TurnScreenOff();
         ESP_LOGI(TAG, "舵机全部归位完成，屏幕已关");
 
-        // ③ 最后下电，保持电流归零
+        // ③ 最后进入待机（不 detach，LEDC 通道保持有效）
         OttoController_Sleep();
         self->shutdown_in_progress_ = false;
-        ESP_LOGI(TAG, "软关机完成：舵机已归位下电、屏幕已关，等待语音唤醒");
+        // 归位耗掉了一部分抑制窗口，从"真正黑屏"这一刻再续 2.5 秒，
+        // 稳稳盖住后面的 goodbye / speaking->listening 回落。
+        if (self->wake_suppress_ms_ < 2500) {
+            self->wake_suppress_ms_ = 2500;
+        }
+        ESP_LOGI(TAG, "软关机完成：舵机已归位待机、屏幕已关（唤醒抑制 %d ms），等待语音唤醒",
+                 self->wake_suppress_ms_);
     }
 
     void EnterSoftShutdown() {
@@ -994,6 +1024,11 @@ private:
             return;
         }
         shutdown_in_progress_ = true;
+
+        // 【修复】开启唤醒抑制窗口：覆盖关机回话、goodbye、状态回落
+        // （speaking -> listening -> idle）。否则 WakeWordFeedbackTask
+        // 会把 speaking->listening 当成"喊了卡卡"，黑屏后约 1.4 秒自动亮回来。
+        wake_suppress_ms_ = 6000;
 
         // 1. 闹钟停掉（正在播报也一并收住）。
         //    StopAlarmSequence 会先置 alarm_active_=false 再删定时器，
@@ -1014,7 +1049,7 @@ private:
         }
         ESP_LOGI(TAG, "关机已开始：闹钟已停、动作队列已清，屏幕保持亮起等待舵机逐位归位");
 
-        // 4. 后台任务：逐位归位 → 关屏 → 下电。
+        // 4. 后台任务：逐位归位 → 关屏 → 待机。
         //    归位约 1.5 秒，不能卡住 MCP 调用线程（否则语音回话都播不出来）。
         // 【修复】不用捕获 lambda：捕获了 this 的 lambda 无法转成 TaskFunction_t
         // （它要求纯 C 函数指针 void(*)(void*)），会报
@@ -1153,15 +1188,18 @@ public:
         InitializeAudioCodec();
         ws_control_server_ = nullptr;
 
-        // 【顺序有讲究】先亮背光，再打提示文字。
-        // 原先是反的：背光还没亮就把文字排进 LVGL，此时 lvgl_display 尚未
-        // 完成 SetupUI()，于是日志报 'SetChatMessage called before SetupUI()'，
-        // 而且这句"启动中..."用户根本看不见——白跑一趟。
+        // 【开机先出画面】只亮背光 + 设一个中性表情，不写任何 "system" 文字。
+        // 【修复】原来这里写 SetChatMessage("system", "启动中...")，而框架的
+        // 配网 / 激活提示（连 WiFi 引导、激活码、二维码）用的正是 system 通道。
+        // 板级一写就把激活信息冲掉，表现就是"连 WiFi 激活没有跳转页面"。
+        // 首次配网时尤其不能碰：让框架自己把激活页面完整画出来。
+        // 顺带消掉 'SetChatMessage called before SetupUI()' 那条警告
+        // （没有文字调用，自然不会在 UI 建好前排队）。
         GetBacklight()->RestoreBrightness();   // ← 背光亮，用户立刻看到画面
         if (display_ != nullptr) {
-            display_->SetChatMessage("system", "启动中...");
-            SafeEmotion("neutral");
+            SafeEmotion("neutral");            // 表情控件独立，不会覆盖文字
         }
+        ESP_LOGI(TAG, "开机：背光已亮，system 文字留给框架（配网/激活提示不被覆盖）");
 
         // 到这里所有成员都已构造完毕，才允许按钮回调生效
         boot_ready_ = true;
