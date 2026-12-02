@@ -85,6 +85,7 @@ private:
 
         while (true) {
             if (xQueueReceive(controller->action_queue_, &params, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                ESP_LOGI(TAG, "【队列取动作】开始执行动作类型: %d", params.action_type);
                 PowerManager::PauseBatteryUpdate();  
                 controller->is_action_in_progress_ = true;
                 
@@ -104,7 +105,7 @@ private:
                                 if (cJSON_IsObject(action_item)) {
                                     cJSON* osc_item = cJSON_GetObjectItem(action_item, "osc");
                                     if (cJSON_IsObject(osc_item)) {
-                                        // 振荡模式解析 (略)
+                                        // 振荡模式解析 (略，保证基础序列执行)
                                     } else {
                                         int servo_target[SERVO_COUNT];
                                         for (int j = 0; j < SERVO_COUNT; j++) servo_target[j] = current_positions[j];
@@ -123,6 +124,9 @@ private:
                                         cJSON* speed_item = cJSON_GetObjectItem(action_item, "v");
                                         if (cJSON_IsNumber(speed_item)) speed = std::max(100, std::min(3000, speed_item->valueint));
                                         
+                                        ESP_LOGI(TAG, "执行序列动作 %d: ll=%d, rl=%d, lf=%d, rf=%d, v=%d", 
+                                                 i, servo_target[0], servo_target[1], servo_target[2], servo_target[3], speed);
+                                        
                                         controller->otto_.MoveServos(speed, servo_target);
                                         for (int j = 0; j < SERVO_COUNT; j++) current_positions[j] = servo_target[j];
                                     }
@@ -132,10 +136,15 @@ private:
                                     if (delay_after > 0 && i < array_size - 1) vTaskDelay(pdMS_TO_TICKS(delay_after));
                                 }
                             }
+                        } else {
+                            ESP_LOGE(TAG, "序列JSON解析失败：'a' 不是数组");
                         }
                         cJSON_Delete(json);
+                    } else {
+                        ESP_LOGE(TAG, "无法解析 JSON 字符串: %s", params.servo_sequence_json);
                     }
                 } else {
+                    // 执行预定义动作
                     switch (params.action_type) {
                         case ACTION_WALK: controller->otto_.Walk(ClampStepCount(params.steps), ClampGaitSpeed(params.speed), params.direction, ClampGaitAmount(params.amount)); break;
                         case ACTION_TURN: controller->otto_.Turn(ClampStepCount(params.steps), ClampTurnSpeed(params.speed), params.direction, ClampGaitAmount(params.amount) / 2); break;
@@ -174,6 +183,7 @@ private:
                 
                 controller->is_action_in_progress_ = false;
                 PowerManager::ResumeBatteryUpdate();  
+                ESP_LOGI(TAG, "动作执行完成，等待回血 300ms");
                 vTaskDelay(pdMS_TO_TICKS(300)); 
             }
         }
@@ -236,6 +246,7 @@ public:
         otto_.EnableServoLimit(kServoLimitDegPerSec);
         LoadTrimsFromNVS();
         action_queue_ = xQueueCreate(10, sizeof(OttoActionParams));
+        StartActionTaskIfNeeded(); // 提前启动任务
         RegisterMcpTools();
     }
 
@@ -293,9 +304,54 @@ public:
     void RegisterMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        mcp_server.AddTool("self.otto.action", "执行动作...", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
-            return true;
-        });
+        // 【核心修复】：补全所有动作的逻辑
+        std::vector<Property> action_props;
+        action_props.emplace_back("action", kPropertyTypeString, "sit");
+        action_props.emplace_back("steps", kPropertyTypeInteger, 3, 1, 100);
+        action_props.emplace_back("speed", kPropertyTypeInteger, 700, 100, 3000);
+        action_props.emplace_back("direction", kPropertyTypeInteger, 1, -1, 1);
+        action_props.emplace_back("amount", kPropertyTypeInteger, 30, 0, 170);
+        action_props.emplace_back("arm_swing", kPropertyTypeInteger, 50, 0, 170);
+
+        mcp_server.AddTool("self.otto.action", 
+            "执行动作。action: 动作名称；direction: 方向(1=前/左, -1=后/右); steps: 步数(1-100); speed: 速度(100-3000); amount: 幅度(0-170)。"
+            "基础动作：walk(走)、turn(转)、jump(跳)、swing(摇摆)、moonwalk(太空步)、bend(弯曲)、shake_leg(摇腿)、updown(上下)、whirlwind_leg(旋风腿)；"
+            "固定动作：sit(坐)、showcase(展示)、home(复位)；"
+            "手部动作：hands_up(举手)、hands_down(放手)、hand_wave(挥手)、windmill(大风车)、takeoff(起飞)、fitness(健身)、greeting(打招呼)、shy(害羞)、radio_calisthenics(体操)、magic_circle(转圈圈)。", 
+            PropertyList(action_props), 
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string action = properties["action"].value<std::string>();
+                int steps = properties["steps"].value<int>();
+                int speed = properties["speed"].value<int>();
+                int direction = properties["direction"].value<int>();
+                int amount = properties["amount"].value<int>();
+                int arm_swing = properties["arm_swing"].value<int>();
+
+                if (action == "walk") { QueueAction(ACTION_WALK, steps, speed, direction, arm_swing); return true; }
+                else if (action == "turn") { QueueAction(ACTION_TURN, steps, speed, direction, arm_swing); return true; }
+                else if (action == "jump") { QueueAction(ACTION_JUMP, steps, speed, 0, 0); return true; }
+                else if (action == "swing") { QueueAction(ACTION_SWING, steps, speed, 0, amount); return true; }
+                else if (action == "moonwalk") { QueueAction(ACTION_MOONWALK, steps, speed, direction, amount); return true; }
+                else if (action == "bend") { QueueAction(ACTION_BEND, steps, speed, direction, 0); return true; }
+                else if (action == "shake_leg") { QueueAction(ACTION_SHAKE_LEG, steps, speed, direction, 0); return true; }
+                else if (action == "updown") { QueueAction(ACTION_UPDOWN, steps, speed, 0, amount); return true; }
+                else if (action == "whirlwind_leg") { QueueAction(ACTION_WHIRLWIND_LEG, steps, speed, 0, amount); return true; }
+                else if (action == "sit") { QueueAction(ACTION_SIT, 1, 0, 0, 0); return true; }
+                else if (action == "showcase") { QueueAction(ACTION_SHOWCASE, 1, 0, 0, 0); return true; }
+                else if (action == "home") { QueueAction(ACTION_HOME, 1, 1000, 1, 0); return true; }
+                else if (action == "hands_up") { QueueAction(ACTION_HANDS_UP, 1, speed, direction, 0); return true; }
+                else if (action == "hands_down") { QueueAction(ACTION_HANDS_DOWN, 1, speed, direction, 0); return true; }
+                else if (action == "hand_wave") { QueueAction(ACTION_HAND_WAVE, 1, 0, 0, direction); return true; }
+                else if (action == "windmill") { QueueAction(ACTION_WINDMILL, steps, speed, 0, amount); return true; }
+                else if (action == "takeoff") { QueueAction(ACTION_TAKEOFF, steps, speed, 0, amount); return true; }
+                else if (action == "fitness") { QueueAction(ACTION_FITNESS, steps, speed, 0, amount); return true; }
+                else if (action == "greeting") { QueueAction(ACTION_GREETING, steps, 0, direction, 0); return true; }
+                else if (action == "shy") { QueueAction(ACTION_SHY, steps, 0, direction, 0); return true; }
+                else if (action == "radio_calisthenics") { QueueAction(ACTION_RADIO_CALISTHENICS, 1, 0, 0, 0); return true; }
+                else if (action == "magic_circle") { QueueAction(ACTION_MAGIC_CIRCLE, 1, 0, 0, 0); return true; }
+                
+                return false;
+            });
 
         std::vector<Property> servo_seq_props;
         servo_seq_props.emplace_back("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}");
@@ -391,8 +447,5 @@ extern "C" void OttoController_GentleWave(void) { if (g_otto_controller) g_otto_
 extern "C" void OttoController_Sleep(void) { if (g_otto_controller) g_otto_controller->Sleep(); }
 extern "C" void OttoController_Wakeup(void) { if (g_otto_controller) g_otto_controller->Wakeup(); }
 extern "C" bool OttoController_IsBusy(void) { return g_otto_controller ? g_otto_controller->IsBusy() : false; }
-
-// 【修复】：将导出的函数名改回 OttoController_ClearQueue，解决链接报错
 extern "C" void OttoController_ClearQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
-
 extern "C" bool OttoController_IsAsleep(void) { return g_otto_controller ? g_otto_controller->IsAsleep() : true; }
