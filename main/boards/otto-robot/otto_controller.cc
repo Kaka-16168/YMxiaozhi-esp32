@@ -58,7 +58,7 @@ private:
     QueueHandle_t action_queue_;
     bool has_hands_ = false;
     bool is_action_in_progress_ = false;
-    bool is_asleep_ = false;            // 软关机下电标志（DetachServos 之后为 true）
+    bool is_asleep_ = false;            // 软关机待机标志（舵机已停在中立姿态）
 
     struct OttoActionParams {
         int action_type;
@@ -750,23 +750,26 @@ public:
         QueueAction(ACTION_GREETING, 2, 1500, direction, 0);
     }
 
-    // ======== 新增：舵机下电（省电用）========
-    // 归位完成后调用， detach 全部舵机，去掉保持电流。
-    // 注意：必须在 ActionTask 已经把 Home 执行完之后调用，否则会把正在跑的动作掐断。
+    // ======== 软关机：舵机停在中立姿态 ========
+    // ★【修复】不再调用 otto_.DetachServos() ★
+    // 原实现 Sleep() detach、Wakeup() attach 来回切。日志里唤醒时连着 6 行
+    //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
+    // 说明 DetachServos() 只停了 PWM，GPIO 与 LEDC 通道配置仍被 LEDC reserve；
+    // 再 AttachServos() 对同一批 GPIO 二次 ledc_channel_config 就报冲突，
+    // 通道可能被置为无效 —— 这正是"唤醒后所有动作右边腿脚不动"的根源。
+    //
+    // 现在关机前已由 HomeBeforeSleep() 逐位归位到中位，舵机空载保持电流很小；
+    // 这里只清队列 + 置睡眠标志，【不碰 LEDC 通道】，唤醒时 PWM 一直有效，
+    // 不需要任何 attach 恢复动作，动作立刻就能做。
+    // 屏幕背光与 MCU 才是关机后的主要功耗，这点保持电流可忽略。
     void Sleep() {
-        // 只 detach 舵机，**不销毁 ActionTask、不重建 action_queue_**：
-        // 队列和任务在构造函数里创建一次并长期存活，中途 vTaskDelete + xQueueCreate
-        // 会让仍在跑的 ActionTask 拿到已销毁的队列句柄（野指针）。
-        // 这里改为清空队列 + 置睡眠标志，ActionTask 照常空转等待，唤醒即可用。
+        // 不销毁 ActionTask、不重建 action_queue_：队列和任务在构造函数里
+        // 创建一次并长期存活，中途销毁会让 ActionTask 拿到野句柄。
         xQueueReset(action_queue_);
         is_action_in_progress_ = false;
         is_asleep_ = true;
-
-        // DetachServos()：Otto 库真实的批量下电接口，释放全部 LEDC 通道，
-        // 舵机保持电流归零 —— 这是软关机省电的关键一步。
-        otto_.DetachServos();
-        otto_.SetRestState(false);                    // 已下电，不再是 resting 姿态
-        ESP_LOGI(TAG, "舵机已下电（DetachServos），保持电流归零");
+        otto_.SetRestState(false);
+        ESP_LOGI(TAG, "软关机：舵机停在中立姿态（不 detach，唤醒后 PWM 直接可用）");
     }
 
     // ======== 新增：唤醒后重新上电并归位 ========
@@ -779,12 +782,22 @@ public:
         }
         is_asleep_ = false;
 
-        // AttachServos() 重新接管通道。注意：attach 瞬间舵机没有目标位置，
-        // 会先自己弹到当前 PWM 对应的角度，可能轻微一抖，属正常现象。
-        otto_.AttachServos();
+        // ★【修复】不再调用 otto_.AttachServos() ★
+        // 日志铁证：唤醒时连着 6 行
+        //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
+        // 这 6 个正是 Init() 已配置过的舵机脚。DetachServos() 只做 ledc_stop
+        // （停 PWM），GPIO 与 LEDC 通道配置仍然保留；再 AttachServos() 会对
+        // 同一批 GPIO 二次 ledc_channel_config，驱动判定冲突后打印警告，
+        // 并且可能把通道置为无效 —— 结果就是唤醒后所有动作舵机不出力，
+        // 右侧（本来力矩就偏弱）最先表现为"完全不动"。
+        //
+        // 正确做法：跳过重复 attach，直接重新下发目标角度。Home() 内部的
+        // MoveServos 会重新写 duty + ledc_update_duty，PWM 自然恢复输出。
+        // 显式清 resting 标志，防止 Home() 因"已在归位态"被直接跳过。
+        otto_.SetRestState(false);
         StartActionTaskIfNeeded();                    // 幂等，任务还在时什么都不做
         QueueAction(ACTION_HOME, 1, kHomeSettleSpeedMs, 1, 0);      // 上电慢速归位，避免猛地一抖
-        ESP_LOGI(TAG, "舵机重新上电，已入队归位动作");
+        ESP_LOGI(TAG, "舵机 PWM 已恢复（跳过重复 attach，不再报 ledc not usable），已入队归位动作");
     }
 
     // 是否有手部舵机（otto_robot.cc 决定招手方式时用）
@@ -829,13 +842,13 @@ public:
     }
 
     // ======== 【关机修复】下电前先逐个归位 ===========
-    // 原来 EnterSoftShutdown() 同步就把背光调 0，然后后台任务直接 DetachServos()，
-    // 舵机停在最后一个动作的任意姿态上被断电 —— 用户看到的就是"还没复位就黑屏了"。
+    // 原来 EnterSoftShutdown() 同步就把背光调 0，然后后台任务直接收尾，
+    // 舵机停在最后一个动作的任意姿态上 —— 用户看到的就是"还没复位就黑屏了"。
     // 现在由板级先调本函数：清队列 → 等当前动作收尾 → 逐舵机错峰归位，
-    // 全程保持亮屏；归位返回后才允许关屏 + 下电。
+    // 全程保持亮屏；归位返回后才允许关屏 + 进入待机。
     void HomeBeforeSleep() {
         if (is_asleep_) {
-            ESP_LOGW(TAG, "舵机已下电，跳过关机归位");
+            ESP_LOGW(TAG, "舵机已在待机，跳过关机归位");
             return;
         }
         // 1. 丢掉队列里积压的动作，别让它们在归位过程中插进来
@@ -869,7 +882,7 @@ public:
         }
     }
 
-    // 舵机是否已下电（背光恢复需要等归位完成，靠这个判断）
+    // 舵机是否处于软关机待机（背光恢复需要等归位完成，靠这个判断）
     bool IsAsleep() const { return is_asleep_; }
 
     void RegisterMcpTools() {
@@ -1082,23 +1095,27 @@ public:
                                return true;
                            });
 
-        // 【优化3】舵机下电： extremity 归位后 detach，去掉保持电流
+        // 【优化3】舵机待机：先逐位归位到中位，再清空动作队列进入待机。
+        // 不再 detach/attach 切换 LEDC 通道，唤醒后 PWM 直接可用。
         mcp_server.AddTool("self.otto.sleep",
-                           "舵机下电省电。先归位到中立姿态，再关闭全部舵机 PWM 输出，"
-                           "消除保持电流。下电后需调用 self.otto.wake 才能再次动作。",
+                           "舵机待机省电。先逐个归位到中立姿态，再清空动作队列，"
+                           "不关闭 LEDC 通道（避免唤醒后通道冲突导致舵机不动）。需调用 self.otto.wake 恢复。",
                            PropertyList(),
                            [this](const PropertyList& properties) -> ReturnValue {
-                               QueueAction(ACTION_HOME, 1, 1000, 1, 0);
+                               // 【修复】原来先 QueueAction(HOME) 再 Sleep()，
+                               // 而 Sleep() 内部 xQueueReset 会把刚入队的 Home 清掉，
+                               // 归位根本没执行。改为阻塞式逐位归位后再进待机。
+                               HomeBeforeSleep();
                                Sleep();
-                               return "舵机已归位并下电";
+                               return "舵机已归位并进入待机";
                            });
 
         mcp_server.AddTool("self.otto.wake",
-                           "舵机重新上电。从 sleep 状态恢复，重新 attach 并归位。",
+                           "舵机恢复。从 sleep 待机返回，重新下发中立角度并归位（不重复 attach）。",
                            PropertyList(),
                            [this](const PropertyList& properties) -> ReturnValue {
                                Wakeup();
-                               return "舵机已重新上电并归位";
+                               return "舵机已恢复并归位";
                            });
 
         mcp_server.AddTool(
@@ -1288,7 +1305,7 @@ extern "C" void OttoController_GentleWave(void) {
 }
 
 // ================================================================
-// 【优化 3】软关机：归位 → 逐个 detach 下电（保持电流归零）
+// 【优化 3】软关机：归位 → 停在中位进入待机（不 detach，通道保持有效）
 // ================================================================
 extern "C" void OttoController_Sleep(void) {
     if (g_otto_controller == nullptr) {
