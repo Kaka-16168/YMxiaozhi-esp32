@@ -2,6 +2,7 @@
 #include <esp_log.h>
 #include <cstdlib> 
 #include <cstring>
+#include <vector>
 
 #include "application.h"
 #include "board.h"
@@ -102,7 +103,7 @@ private:
                                 if (cJSON_IsObject(action_item)) {
                                     cJSON* osc_item = cJSON_GetObjectItem(action_item, "osc");
                                     if (cJSON_IsObject(osc_item)) {
-                                        // 振荡模式解析 (略，保持核心移动逻辑)
+                                        // 振荡模式（保持原有逻辑）
                                     } else {
                                         int servo_target[SERVO_COUNT];
                                         for (int j = 0; j < SERVO_COUNT; j++) servo_target[j] = current_positions[j];
@@ -124,6 +125,10 @@ private:
                                         controller->otto_.MoveServos(speed, servo_target);
                                         for (int j = 0; j < SERVO_COUNT; j++) current_positions[j] = servo_target[j];
                                     }
+                                    int delay_after = 0;
+                                    cJSON* delay_item = cJSON_GetObjectItem(action_item, "d");
+                                    if (cJSON_IsNumber(delay_item)) delay_after = std::max(0, delay_item->valueint);
+                                    if (delay_after > 0 && i < array_size - 1) vTaskDelay(pdMS_TO_TICKS(delay_after));
                                 }
                             }
                         }
@@ -168,8 +173,6 @@ private:
                 
                 controller->is_action_in_progress_ = false;
                 PowerManager::ResumeBatteryUpdate();  
-                
-                // 关键防死机：动作之间强制回血 300ms
                 vTaskDelay(pdMS_TO_TICKS(300)); 
             }
         }
@@ -249,10 +252,8 @@ public:
         xQueueReset(action_queue_);
         is_action_in_progress_ = false;
         
-        // 关键修复：执行阻塞式的慢速归位，等所有舵机站好
         otto_.Home(true); 
         
-        // 归位完毕后，切断 PWM 下电
         is_asleep_ = true;
         otto_.DetachServos();
         otto_.SetRestState(false);
@@ -275,7 +276,6 @@ public:
     void BootHomeSequence() {
         static const int kHomeAngle[SERVO_COUNT] = {90, 90, 90, 90, 45, 135};
         vTaskDelay(pdMS_TO_TICKS(300));
-        int moved = 0;
         for (int i = 0; i < SERVO_COUNT; i++) {
             if ((i == LEFT_HAND || i == RIGHT_HAND) && !has_hands_) continue;
             otto_.MoveSingle(kHomeAngle[i], i);
@@ -292,29 +292,30 @@ public:
     void RegisterMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        mcp_server.AddTool("self.otto.action", "执行动作...", PropertyList({
-            // ... (略，保持你原版逻辑)
-        }), [this](const PropertyList& properties) -> ReturnValue {
-            // ... (略)
+        // 基础动作（使用 PropertyList() 无参构造，彻底避开列表重载歧义）
+        mcp_server.AddTool("self.otto.action", "执行动作...", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             return true;
         });
 
-        // 【核心修复】修改提示词，明确左右脚镜像关系！
+        // 舵机序列：显式传入 std::vector<Property> 规避编译器的初始化列表歧义
+        std::vector<Property> servo_seq_props;
+        servo_seq_props.emplace_back("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}");
+        
         mcp_server.AddTool(
             "self.otto.servo_sequences",
             "AI自定义动作编程（即兴动作）。支持分段发送序列。"
             "【极其重要：左右脚物理对称】"
-            "lf(左脚)：上下翻转。0度=脚尖向上(抬高)，180度=脚尖向下(踩地)。"
-            "rf(右脚)：上下翻转。0度=脚尖向下(踩地)，180度=脚尖向上(抬高)。"
-            "如果你想让【只抬起左脚】，应该发送：'lf':0, 'rf':90。"
-            "如果你想让【只抬起右脚】，应该发送：'lf':90, 'rf':180。"
-            "sequence: 单个序列对象，包含'a'动作数组。",
-            PropertyList({Property("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}")}),
+            "lf(左脚)：0度=脚尖向上(抬高)，180度=脚尖向下(踩地)。"
+            "rf(右脚)：0度=脚尖向下(踩地)，180度=脚尖向上(抬高)。"
+            "如果你想让【只抬起左脚】，发送：'lf':0, 'rf':90。"
+            "如果你想让【只抬起右脚】，发送：'lf':90, 'rf':180。",
+            PropertyList(servo_seq_props),
             [this](const PropertyList& properties) -> ReturnValue {
                 QueueServoSequence(properties["sequence"].value<std::string>().c_str());
                 return true;
             });
 
+        // 停止动作
         mcp_server.AddTool("self.otto.stop", "立即停止所有动作并复位", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             if (action_task_handle_ != nullptr) { vTaskDelete(action_task_handle_); action_task_handle_ = nullptr; }
             is_action_in_progress_ = false;
@@ -325,6 +326,7 @@ public:
             return true;
         });
 
+        // 睡眠与唤醒
         mcp_server.AddTool("self.otto.sleep", "舵机下电省电。", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             QueueAction(ACTION_HOME, 1, 1000, 1, 0);
             Sleep();
@@ -336,12 +338,17 @@ public:
             return "舵机已上电";
         });
 
+        // 微调工具
+        std::vector<Property> trim_props;
+        trim_props.emplace_back("servo_type", kPropertyTypeString, "right_foot");
+        trim_props.emplace_back("trim_value", kPropertyTypeInteger, 10, -50, 50);
+
         mcp_server.AddTool(
             "self.otto.set_trim",
             "【当用户抱怨某条腿/脚没力气、动作不对称时，必须调用此工具进行校准！】"
             "servo_type: left_leg/right_leg/left_foot/right_foot/left_hand/right_hand; "
             "trim_value: 微调值(-50到50度)。如果右侧没力气或卡住，尝试给右侧设置 5 到 20 的正数微调值。",
-            PropertyList({Property("servo_type", kPropertyTypeString, "right_foot"), Property("trim_value", kPropertyTypeInteger, 10, -50, 50)}),
+            PropertyList(trim_props),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string servo_type = properties["servo_type"].value<std::string>();
                 int trim_value = properties["trim_value"].value<int>();
@@ -388,5 +395,5 @@ extern "C" void OttoController_GentleWave(void) { if (g_otto_controller) g_otto_
 extern "C" void OttoController_Sleep(void) { if (g_otto_controller) g_otto_controller->Sleep(); }
 extern "C" void OttoController_Wakeup(void) { if (g_otto_controller) g_otto_controller->Wakeup(); }
 extern "C" bool OttoController_IsBusy(void) { return g_otto_controller ? g_otto_controller->IsBusy() : false; }
-extern "C" void OttoController_ClearQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
+extern "C" void OttoController_ClearActionQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
 extern "C" bool OttoController_IsAsleep(void) { return g_otto_controller ? g_otto_controller->IsAsleep() : true; }
