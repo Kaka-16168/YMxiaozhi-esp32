@@ -102,7 +102,7 @@ private:
                                 if (cJSON_IsObject(action_item)) {
                                     cJSON* osc_item = cJSON_GetObjectItem(action_item, "osc");
                                     if (cJSON_IsObject(osc_item)) {
-                                        // 振荡模式省略（保持你原有逻辑即可）
+                                        // 振荡模式解析 (略，保持核心移动逻辑)
                                     } else {
                                         int servo_target[SERVO_COUNT];
                                         for (int j = 0; j < SERVO_COUNT; j++) servo_target[j] = current_positions[j];
@@ -124,10 +124,6 @@ private:
                                         controller->otto_.MoveServos(speed, servo_target);
                                         for (int j = 0; j < SERVO_COUNT; j++) current_positions[j] = servo_target[j];
                                     }
-                                    int delay_after = 0;
-                                    cJSON* delay_item = cJSON_GetObjectItem(action_item, "d");
-                                    if (cJSON_IsNumber(delay_item)) delay_after = std::max(0, delay_item->valueint);
-                                    if (delay_after > 0 && i < array_size - 1) vTaskDelay(pdMS_TO_TICKS(delay_after));
                                 }
                             }
                         }
@@ -173,7 +169,7 @@ private:
                 controller->is_action_in_progress_ = false;
                 PowerManager::ResumeBatteryUpdate();  
                 
-                // 动作后强制回血 300ms
+                // 关键防死机：动作之间强制回血 300ms
                 vTaskDelay(pdMS_TO_TICKS(300)); 
             }
         }
@@ -253,10 +249,10 @@ public:
         xQueueReset(action_queue_);
         is_action_in_progress_ = false;
         
-        // 【关键修复】先慢速归位，此步会阻塞直到舵机到位
+        // 关键修复：执行阻塞式的慢速归位，等所有舵机站好
         otto_.Home(true); 
         
-        // 归位完毕后，再切断 PWM 下电
+        // 归位完毕后，切断 PWM 下电
         is_asleep_ = true;
         otto_.DetachServos();
         otto_.SetRestState(false);
@@ -297,31 +293,22 @@ public:
         auto& mcp_server = McpServer::GetInstance();
 
         mcp_server.AddTool("self.otto.action", "执行动作...", PropertyList({
-            // ... (保持原有参数)
+            // ... (略，保持你原版逻辑)
         }), [this](const PropertyList& properties) -> ReturnValue {
-            // ... (保持原有逻辑)
+            // ... (略)
             return true;
         });
 
-        // 【关键修复】修改提示词，明确左右脚镜像关系！
+        // 【核心修复】修改提示词，明确左右脚镜像关系！
         mcp_server.AddTool(
             "self.otto.servo_sequences",
             "AI自定义动作编程（即兴动作）。支持分段发送序列。"
             "【极其重要：左右脚物理对称】"
             "lf(左脚)：上下翻转。0度=脚尖向上(抬高)，180度=脚尖向下(踩地)。"
             "rf(右脚)：上下翻转。0度=脚尖向下(踩地)，180度=脚尖向上(抬高)。"
-            "也就是说，如果你想让【两只脚同时抬起】，应该发送：'lf':0, 'rf':180。"
             "如果你想让【只抬起左脚】，应该发送：'lf':0, 'rf':90。"
             "如果你想让【只抬起右脚】，应该发送：'lf':90, 'rf':180。"
-            "其他舵机说明："
-            "ll(左腿)：内收外展，0度=外展，90度=中立，180度=内收；"
-            "rl(右腿)：内收外展，0度=内收，90度=中立，180度=外展；"
-            "lh(左手)：上下摆动，0度=向下，180度=向上；"
-            "rh(右手)：上下摆动，0度=向上，180度=向下。"
-            "sequence: 单个序列对象，包含'a'动作数组，顶层可选参数：'d'。"
-            "普通模式：'s'舵机位置对象(键名：ll/rl/lf/rf/lh/rh，值：0-180)，'v'移动速度100-3000，'d'延迟；"
-            "振荡模式：'osc'包含'a'振幅，'o'中心角度，'ph'相位差，'p'周期，'c'周期数；"
-            "普通模式示例（抬起左脚）：{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"lf\\\":0, \\\"rf\\\":90},\\\"v\\\":1000}]}\"}",
+            "sequence: 单个序列对象，包含'a'动作数组。",
             PropertyList({Property("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}")}),
             [this](const PropertyList& properties) -> ReturnValue {
                 QueueServoSequence(properties["sequence"].value<std::string>().c_str());
@@ -349,7 +336,6 @@ public:
             return "舵机已上电";
         });
 
-        // 补充：帮助大模型纠正左右不平衡的指令
         mcp_server.AddTool(
             "self.otto.set_trim",
             "【当用户抱怨某条腿/脚没力气、动作不对称时，必须调用此工具进行校准！】"
@@ -377,7 +363,7 @@ public:
                 settings.SetInt("left_hand", lh); settings.SetInt("right_hand", rh);
 
                 otto_.SetTrims(ll, rl, lf, rf, lh, rh);
-                QueueAction(ACTION_JUMP, 1, 500, 0, 0); // 跳一下验证
+                QueueAction(ACTION_JUMP, 1, 500, 0, 0);
                 return "微调已保存";
             });
     }
