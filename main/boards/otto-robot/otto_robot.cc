@@ -227,8 +227,8 @@ private:
     // 而舵机控制器用的正是定时器 0。若探测也用定时器 0，收尾的 ledc_stop
     // 会把舵机 PWM 一起停掉 —— 现象就是 6 个舵机引脚全部报
     // "ledc: GPIO x is not usable"，动作入队了却没有输出。
-    static const ledc_timer_t   kCameraLedcTimer   = LEDC_TIMER_1;
-    static const ledc_channel_t kCameraLedcChannel = LEDC_CHANNEL_1;
+    static const ledc_timer_t   kCameraLedcTimer   = LEDC_TIMER_2;
+    static const ledc_channel_t kCameraLedcChannel = LEDC_CHANNEL_2;
 
     bool DetectCamera() {
         ledc_timer_config_t ledc_timer = {
