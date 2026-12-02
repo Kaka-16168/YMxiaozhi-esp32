@@ -3,6 +3,7 @@
 #include <cstdlib> 
 #include <cstring>
 #include <vector>
+#include <algorithm>
 
 #include "application.h"
 #include "board.h"
@@ -103,7 +104,7 @@ private:
                                 if (cJSON_IsObject(action_item)) {
                                     cJSON* osc_item = cJSON_GetObjectItem(action_item, "osc");
                                     if (cJSON_IsObject(osc_item)) {
-                                        // 振荡模式（保持原有逻辑）
+                                        // 振荡模式解析 (略)
                                     } else {
                                         int servo_target[SERVO_COUNT];
                                         for (int j = 0; j < SERVO_COUNT; j++) servo_target[j] = current_positions[j];
@@ -292,12 +293,10 @@ public:
     void RegisterMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        // 基础动作（使用 PropertyList() 无参构造，彻底避开列表重载歧义）
         mcp_server.AddTool("self.otto.action", "执行动作...", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             return true;
         });
 
-        // 舵机序列：显式传入 std::vector<Property> 规避编译器的初始化列表歧义
         std::vector<Property> servo_seq_props;
         servo_seq_props.emplace_back("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}");
         
@@ -315,7 +314,6 @@ public:
                 return true;
             });
 
-        // 停止动作
         mcp_server.AddTool("self.otto.stop", "立即停止所有动作并复位", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             if (action_task_handle_ != nullptr) { vTaskDelete(action_task_handle_); action_task_handle_ = nullptr; }
             is_action_in_progress_ = false;
@@ -326,7 +324,6 @@ public:
             return true;
         });
 
-        // 睡眠与唤醒
         mcp_server.AddTool("self.otto.sleep", "舵机下电省电。", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             QueueAction(ACTION_HOME, 1, 1000, 1, 0);
             Sleep();
@@ -338,7 +335,6 @@ public:
             return "舵机已上电";
         });
 
-        // 微调工具
         std::vector<Property> trim_props;
         trim_props.emplace_back("servo_type", kPropertyTypeString, "right_foot");
         trim_props.emplace_back("trim_value", kPropertyTypeInteger, 10, -50, 50);
@@ -395,5 +391,8 @@ extern "C" void OttoController_GentleWave(void) { if (g_otto_controller) g_otto_
 extern "C" void OttoController_Sleep(void) { if (g_otto_controller) g_otto_controller->Sleep(); }
 extern "C" void OttoController_Wakeup(void) { if (g_otto_controller) g_otto_controller->Wakeup(); }
 extern "C" bool OttoController_IsBusy(void) { return g_otto_controller ? g_otto_controller->IsBusy() : false; }
-extern "C" void OttoController_ClearActionQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
+
+// 【修复】：将导出的函数名改回 OttoController_ClearQueue，解决链接报错
+extern "C" void OttoController_ClearQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
+
 extern "C" bool OttoController_IsAsleep(void) { return g_otto_controller ? g_otto_controller->IsAsleep() : true; }
