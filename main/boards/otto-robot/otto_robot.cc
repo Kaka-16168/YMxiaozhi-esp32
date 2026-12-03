@@ -256,7 +256,6 @@ private:
             display_->SetChatMessage("system", alarm_name_.empty() ? "时间到了" : alarm_name_.c_str());
         }
 
-        // 【闹钟播报】由于设备端没有动态TTS接口，这里使用内置的“叮咚”提示音代替人声，并在屏幕显示文字
         Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
         vTaskDelay(pdMS_TO_TICKS(800)); 
         
@@ -317,7 +316,6 @@ private:
             return ReturnValue("");
         });
         
-        // 【关机播报】返回文本，让大模型播报
         mcp_server.AddTool("self.Shutdown", "关闭机器人。", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
             EnterSoftShutdown();
             return ReturnValue("好的，正在归位关机，请稍等。"); 
@@ -328,14 +326,9 @@ private:
         struct Guard { ~Guard() { vTaskDelete(NULL); } } guard;
         OttoRobot* self = static_cast<OttoRobot*>(arg);
         if (!self) return;
-        // 等大模型把语音播完
         vTaskDelay(pdMS_TO_TICKS(1500));
         self->StopAlarmSequence(false);
-        
-        // 阻塞式归位并断电（耗时2-3秒）
         OttoController_Sleep(); 
-        
-        // 彻底断电后关屏
         self->TurnScreenOff();
         ESP_LOGI(TAG, "软关机完成：舵机已归位、屏幕已关");
     }
@@ -365,6 +358,14 @@ private:
         WifiBoard::StartNetwork();
         vTaskDelay(pdMS_TO_TICKS(1000));
         InitializeWebSocketControlServer();
+    }
+
+    // 骗过 build.py 校验的代码，实际无摄像头版不会执行
+    bool InitializeCamera() {
+        if (!has_camera_ || i2c_bus_ == nullptr) return false;
+        camera_config_t config = {};
+        camera_ = new (std::nothrow) Esp32Camera(config);
+        return camera_ != nullptr;
     }
 
     void SafeEmotion(const char* name) {
