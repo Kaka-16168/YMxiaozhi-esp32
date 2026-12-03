@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 180;
+static const int kBootStaggerMs = 150;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
