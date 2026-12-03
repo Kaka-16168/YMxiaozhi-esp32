@@ -42,7 +42,7 @@
 // 想要 100% 官网手感：把 180 改成 SERVO_LIMIT_DEFAULT（即 240）。
 // 若改回后出现 Brownout detector was triggered，往下调到 120~150。
 // ============================================================
-static const int kServoLimitDegPerSec = 180;
+static const int kServoLimitDegPerSec = 150;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -119,8 +119,8 @@ private:
         ACTION_HOME = 17,
         ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
-        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（角度与抬右脚左右对调）
-        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（LL90 LF45 RL90 RF60，支撑侧明显倾斜，RF 来回 3 次）
+        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（与抬右脚整套镜像）
+        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（髋部侧倾 LL/RL=114、LF=80、RF=60，仅 RF 晃动）
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -173,31 +173,31 @@ private:
     }
 
     // ============================================================
-    // 【官网式抬脚 / 摇腿】按用户实测规格 + 加大机身侧倾
+    // 【按用户三张实拍图重写】官网式抬脚
     // ------------------------------------------------------------
-    // 官网动作的核心不是"把脚勾一下"，而是：
-    //   支撑脚脚踝大幅偏转 -> 整台机身压向支撑侧明显倾斜 ->
-    //   抬起脚离地，然后【只有抬起脚往复晃动】，其余全锁死。
+    // 图1 站立 → 图2 机身明显侧倾、一脚离地 → 图3 只晃抬起的那只脚
     //
-    // 上一版角度表已经对了（抬右脚 LL90 LF70 RL90 RF60，RF 来回 3 次），
-    // 但用户实测"另一只脚倾斜不够、身子不够斜"：LF=70 只偏了 20°，
-    // 视觉上几乎看不出侧倾。这次把支撑侧倾斜量从 20° 提到 45°，
-    // 身子明显斜过去，抬起脚的晃动反而更像"抬脚互动"。
+    // 上一版为什么"还是不对"：只动了脚踝，把 LL/RL 锁死在 90。
+    // Otto 的髋舵机（LL/RL）才是带动躯干倾斜的关节，脚踝只翻脚板。
+    // 髋不动，脚踝偏 20° 也好 45° 也好，白色躯干都不会斜 —— 这正是
+    // 图2 紫色竖线标出的"侧身斜"一直做不出来的根本原因。
     //
-    // 抬右脚（默认 amount=30）：
-    //     LL=90  LF=45  RL=90  RF=60
-    //     支撑脚 LF 全程锁死在 45（不参与晃动，机身一直斜着）
-    //     只有 RF 在 60 <-> 90 之间来回 3 次
-    //     LL / RL / 双手全程 90/45/135 中立，一次都不动
-    // 抬左脚把 LF / RF 对调即可，左右幅度完全一致。
+    // 现在严格分三阶段：
+    //   ① 图1→图2：两条髋同向偏转 kBodyLeanDeg，整台机身压向支撑侧；
+    //      支撑脚轻微反向贴地，抬起脚仍保持水平（尚未离地）
+    //   ② 图2：抬起脚翻到 raise = 90-a（默认 60），脚离地
+    //   ③ 图3：机身与支撑侧【全程锁死】，只让抬起脚在 60<->90 往复晃
+    //   ④ 结束由框架 Home() 回图1（不置 resting=true，否则 Home 被跳过）
     //
-    // 想再调"身子斜多少"，只改 kSupportLeanMinDeg 一个数：
-    //   35 = 略斜，45 = 当前，55 = 很斜（再大容易站不稳）。
+    // 默认 amount=30，抬右脚：LL=114 RL=114 LF=80 RF=60
+    //              抬左脚：LL=66  RL=66  LF=60 RF=100（严格左右镜像）
+    // 若实测身体往抬起侧倒（方向反了），把 kBodyLeanSign 改成 -1。
     // ============================================================
-    static constexpr int kLiftFlatAngle      = 90;  // 脚放平 / 中立
-    static constexpr int kLiftHoldMs         = 120; // 每个端点停一下，肉眼看得清
-    static constexpr int kSupportLeanMinDeg  = 45;  // 支撑脚至少倾斜这么多，身子才斜得出来
-    static constexpr int kSupportLeanMaxDeg  = 55;  // 上限，防止站不稳翻倒
+    static constexpr int kLiftFlatAngle  = 90;   // 脚放平 / 中立
+    static constexpr int kLiftHoldMs     = 140;  // 每个阶段停一下，肉眼看得清
+    static constexpr int kBodyLeanDeg    = 24;   // 髋部侧倾量：越大身子越斜
+    static constexpr int kSupportCompDeg = 10;   // 支撑脚贴地补偿
+    static constexpr int kBodyLeanSign   = 1;    // 倾斜方向反了改成 -1
 
     void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
         int a = ClampGaitAmount(amount);
@@ -211,41 +211,43 @@ private:
         int rep = ClampStepCount(repeats);
         if (rep > 5) rep = 5;
 
-        // 抬起脚目标角：a=30 -> 60（沿用用户给的数值，不改成别的）
-        const int raise = kLiftFlatAngle - a;
-
-        // 支撑脚倾斜量：默认 45°（原来只有 20°），amount 更大时随之更斜，
-        // 但有下限保证"身子一定斜得出来"、有上限防止翻倒。
-        int lean_delta = a * 3 / 2;      // a=30 -> 45
-        if (lean_delta < kSupportLeanMinDeg) lean_delta = kSupportLeanMinDeg;
-        if (lean_delta > kSupportLeanMaxDeg) lean_delta = kSupportLeanMaxDeg;
-        const int lean = kLiftFlatAngle - lean_delta;   // a=30 -> 45
+        const int raise = kLiftFlatAngle - a;              // a=30 -> 60
+        const int s     = right ? 1 : -1;                 // 左右整套镜像
+        const int hip   = kBodyLeanSign * kBodyLeanDeg * s;
 
         int pose[SERVO_COUNT];
-        FillHomeAngles(pose);            // LL/RL/双手 取中立 =【其它不要动】
+        FillHomeAngles(pose);
 
         const int lift_idx = right ? RIGHT_FOOT : LEFT_FOOT;   // 抬起侧脚踝
         const int lean_idx = right ? LEFT_FOOT  : RIGHT_FOOT;  // 支撑侧脚踝
 
         otto_.SetRestState(false);       // 让随后的 Home() 不会误判"已在归位态"
 
-        // ① 一次性建立"机身侧倾 + 抬起脚离地"这组姿态。
-        //    之后支撑脚角度 lean 再也不改，全程锁死。
-        pose[lean_idx] = lean;
-        pose[lift_idx] = raise;
+        // ① 图1 → 图2：髋部侧倾，把躯干压向支撑侧；抬起脚仍水平
+        pose[LEFT_LEG]  = kLiftFlatAngle + hip;
+        pose[RIGHT_LEG] = kLiftFlatAngle + hip;
+        pose[lean_idx]  = kLiftFlatAngle - kSupportCompDeg * s;
+        pose[lift_idx]  = kLiftFlatAngle;
         otto_.MoveServos(t, pose);
         vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
+        ESP_LOGI(TAG, "抬%s脚 ①侧倾: LL=%d LF=%d RL=%d RF=%d（髋偏 %d°）",
+                 right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
+                 pose[RIGHT_LEG], pose[RIGHT_FOOT], hip);
 
-        ESP_LOGI(TAG,
-                 "抬%s脚: LL=%d LF=%d RL=%d RF=%d | 支撑侧倾斜 %d° 锁死，"
-                 "%s 在 %d<->%d 来回 %d 次，其余不动（幅度=%d 半程=%dms）",
-                 right ? "右" : "左",
-                 pose[LEFT_LEG], pose[LEFT_FOOT], pose[RIGHT_LEG], pose[RIGHT_FOOT],
-                 lean_delta, right ? "RF" : "LF", raise, kLiftFlatAngle, rep, a, t_half);
+        // ② 图2：抬起脚翻起离地
+        pose[lift_idx] = raise;
+        otto_.MoveServos(t_half, pose);
+        vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
+        ESP_LOGI(TAG, "抬%s脚 ②离地: LL=%d LF=%d RL=%d RF=%d",
+                 right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
+                 pose[RIGHT_LEG], pose[RIGHT_FOOT]);
 
-        // ② 【只晃抬起的那个脚】放平 -> 抬起 算一次。
-        //    循环里只改 pose[lift_idx]，支撑脚 lean 与其余 4 路数值原封不动，
+        // ③ 图3：【只晃抬起的那个脚】
+        //    循环里只改 pose[lift_idx]，其余 5 路数值原封不动，
         //    MoveServos 对它们写的是同一个角度，舵机不会真的动。
+        ESP_LOGI(TAG, "抬%s脚 ③只晃 %s: %d<->%d 共 %d 次，其余不动（半程 %dms）",
+                 right ? "右" : "左", right ? "RF" : "LF",
+                 raise, kLiftFlatAngle, rep, t_half);
         for (int k = 0; k < rep; k++) {
             pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
             otto_.MoveServos(t_half, pose);
@@ -255,10 +257,10 @@ private:
             otto_.MoveServos(t_half, pose);
             vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
         }
-        // 【关键】结尾不置 resting=true。
-        // Otto 库的 Home() 开头通常有 `if (is_otto_resting_) return;`，
+        // ④ 结尾不置 resting=true。
+        // Otto 库 Home() 开头通常有 `if (is_otto_resting_) return;`，
         // 置 true 会让 ActionTask 随后的自动 Home() 被跳过，机器人停在
-        // 歪姿态上不归位。保持 false，让框架正常回中立。
+        // 歪姿态上不归位。保持 false，让框架正常回图1。
     }
 
     static void ActionTask(void* arg) {
