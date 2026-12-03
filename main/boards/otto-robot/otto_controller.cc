@@ -25,7 +25,24 @@
 // ============================================================
 // 舵机角速度上限（度/秒）。库默认 240，这里压到一半：
 // 任何动作的角度变化都被插值摊开，瞬时电流峰值随之下降，这是防卡死的根本手段。
-static const int kServoLimitDegPerSec = 70;  // 转圈圈也靠它减速，想更慢调 55~60
+// ============================================================
+// 【对齐官网】全局角速度限速
+// ------------------------------------------------------------
+// 官网 otto_controller.cc 完全没有 EnableServoLimit()，走 Otto 库默认
+// SERVO_LIMIT_DEFAULT = 240 度/秒，所以官网每个动作都干脆利落、转圈有劲。
+// 之前为了防 Brownout 压到 70 度/秒，等于给所有动作套了一层 3.4 倍的
+// 全局减速带 —— 模型给的 speed 再小也像慢动作，这是"动作不完美"的最大来源。
+//
+// 现在提到 180：接近官网手感（快 2.6 倍），同时留一点余量。
+// 防掉电已由另外三道保险承担，不再靠压速度：
+//   ① 开机/唤醒 6 路舵机逐位错峰上电（180ms 间隔）
+//   ② 动作之间 300ms 回血
+//   ③ 序列振荡器左右对称限幅
+//
+// 想要 100% 官网手感：把 180 改成 SERVO_LIMIT_DEFAULT（即 240）。
+// 若改回后出现 Brownout detector was triggered，往下调到 120~150。
+// ============================================================
+static const int kServoLimitDegPerSec = 180;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -48,8 +65,9 @@ static const int kGaitSpeedMin = 100;     // 官方范围 100~3000，默认 700
 static const int kGaitSpeedMax = 3000;
 static const int kGaitAmountMax = 170;    // 官方范围 0~170，默认 30
 static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
-// 转身特有下限：官方 Turn 默认周期就是 2000ms，这里只兜住"过快"，不再叠加速率倍数
-static const int kTurnSpeedMin = 900;
+// 【对齐官网】官网 Turn 直接吃 params.speed，没有任何专属下限。
+// 之前这里设了 kTurnSpeedMin=900，模型按文档给的 700 会被抬到 900，
+// 转身比官网慢且"不到位"。现统一走 ClampGaitSpeed(100~3000)。
 
 class OttoController {
 private:
@@ -102,7 +120,7 @@ private:
         ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
         ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（角度与抬右脚左右对调）
-        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（LL90 LF70 RL90 RF60，RF 来回 3 次）
+        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（LL90 LF45 RL90 RF60，支撑侧明显倾斜，RF 来回 3 次）
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -121,14 +139,8 @@ private:
         if (amount > kGaitAmountMax) return kGaitAmountMax;
         return amount;
     }
-    // 转身比行走更容易失稳（双脚支撑面一直在切换），所以只设一个较保守的速度下限，
-    // 不再叠加倍数减速——倍数会让模型给的 speed 参数完全失去意义。幅度由调用方减半。
-    static int ClampTurnSpeed(int speed) {
-        if (speed < kTurnSpeedMin) return kTurnSpeedMin;
-        if (speed > kGaitSpeedMax) return kGaitSpeedMax;
-        return speed;
-    }
-
+    // 【对齐官网】转身不再有专属减速：ClampTurnSpeed() 已删除，
+    // ACTION_TURN 与 Walk 一样直接用 ClampGaitSpeed(params.speed)。
     static int ClampStepCount(int steps) {
         if (steps < 1) return 1;
         if (steps > kStepCountMax) return kStepCountMax;
@@ -161,66 +173,79 @@ private:
     }
 
     // ============================================================
-    // 【按用户实测规格重写】官网式抬脚
+    // 【官网式抬脚 / 摇腿】按用户实测规格 + 加大机身侧倾
     // ------------------------------------------------------------
-    // 用户给出的正确姿态（抬右脚）：
-    //     LL=90, LF=70, RL=90, RF=60，RF 来回 3 次，其它不动。
+    // 官网动作的核心不是"把脚勾一下"，而是：
+    //   支撑脚脚踝大幅偏转 -> 整台机身压向支撑侧明显倾斜 ->
+    //   抬起脚离地，然后【只有抬起脚往复晃动】，其余全锁死。
     //
-    // 关键理解（上一版就是想多了才做不出效果）：
-    //   · 两条腿 LL / RL 全程保持 90，完全不参与。上一版又调髋又算
-    //     重心侧倾，把"抬脚"做成了"歪身子"，所以看着不像抬脚。
-    //   · LF=70 是支撑侧（左脚）只倾斜一点点，让右脚离地；
-    //     RF=60 是抬起侧脚踝的目标角。
-    //   · 只有抬起侧脚踝在 60 <-> 90 之间来回，其余 5 路全程锁死，
-    //     这才是"抬脚"而不是"全身一起动"。
+    // 上一版角度表已经对了（抬右脚 LL90 LF70 RL90 RF60，RF 来回 3 次），
+    // 但用户实测"另一只脚倾斜不够、身子不够斜"：LF=70 只偏了 20°，
+    // 视觉上几乎看不出侧倾。这次把支撑侧倾斜量从 20° 提到 45°，
+    // 身子明显斜过去，抬起脚的晃动反而更像"抬脚互动"。
     //
-    // 默认 amount=30 时精确复现用户给的 60 / 70：
-    //     raise = 90 - a          -> 90-30 = 60
-    //     lean  = 90 - a*2/3      -> 90-20 = 70
-    // 抬左脚按同一规律把 LF / RF 对调（LF=60 抬起、RF=70 支撑），
-    // 左右幅度完全一致，不会再出现"抬左脚和抬右脚效果不一样"。
+    // 抬右脚（默认 amount=30）：
+    //     LL=90  LF=45  RL=90  RF=60
+    //     支撑脚 LF 全程锁死在 45（不参与晃动，机身一直斜着）
+    //     只有 RF 在 60 <-> 90 之间来回 3 次
+    //     LL / RL / 双手全程 90/45/135 中立，一次都不动
+    // 抬左脚把 LF / RF 对调即可，左右幅度完全一致。
+    //
+    // 想再调"身子斜多少"，只改 kSupportLeanMinDeg 一个数：
+    //   35 = 略斜，45 = 当前，55 = 很斜（再大容易站不稳）。
     // ============================================================
-    static constexpr int kLiftFlatAngle = 90;    // 脚放平 / 中立
-    static constexpr int kLiftHoldMs    = 120;   // 每个端点停一下，肉眼看得清
+    static constexpr int kLiftFlatAngle      = 90;  // 脚放平 / 中立
+    static constexpr int kLiftHoldMs         = 120; // 每个端点停一下，肉眼看得清
+    static constexpr int kSupportLeanMinDeg  = 45;  // 支撑脚至少倾斜这么多，身子才斜得出来
+    static constexpr int kSupportLeanMaxDeg  = 55;  // 上限，防止站不稳翻倒
 
     void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
         int a = ClampGaitAmount(amount);
         if (a < 5)  a = 5;
-        if (a > 50) a = 50;              // 抬脚幅度上限，保证站得稳
+        if (a > 50) a = 50;              // 抬起幅度上限，保证站得稳
 
         int t = ClampGaitSpeed(speed_ms);
-        int t_half = t / 2;              // 抬起 / 放平 每个半程的走位时间
+        int t_half = t / 2;              // 晃动每个半程的走位时间
         if (t_half < 150) t_half = 150;
 
         int rep = ClampStepCount(repeats);
         if (rep > 5) rep = 5;
 
-        const int raise = kLiftFlatAngle - a;              // a=30 -> 60
-        const int lean  = kLiftFlatAngle - (a * 2 / 3);   // a=30 -> 70
+        // 抬起脚目标角：a=30 -> 60（沿用用户给的数值，不改成别的）
+        const int raise = kLiftFlatAngle - a;
+
+        // 支撑脚倾斜量：默认 45°（原来只有 20°），amount 更大时随之更斜，
+        // 但有下限保证"身子一定斜得出来"、有上限防止翻倒。
+        int lean_delta = a * 3 / 2;      // a=30 -> 45
+        if (lean_delta < kSupportLeanMinDeg) lean_delta = kSupportLeanMinDeg;
+        if (lean_delta > kSupportLeanMaxDeg) lean_delta = kSupportLeanMaxDeg;
+        const int lean = kLiftFlatAngle - lean_delta;   // a=30 -> 45
 
         int pose[SERVO_COUNT];
-        FillHomeAngles(pose);            // LL/RL/LH/RH 全部取中立 =【其它不动】
+        FillHomeAngles(pose);            // LL/RL/双手 取中立 =【其它不要动】
 
         const int lift_idx = right ? RIGHT_FOOT : LEFT_FOOT;   // 抬起侧脚踝
         const int lean_idx = right ? LEFT_FOOT  : RIGHT_FOOT;  // 支撑侧脚踝
-        pose[lean_idx] = lean;          // 支撑侧只倾斜一点点，让抬起侧离地
-        pose[lift_idx] = raise;         // 抬起侧到达目标角
-
-        ESP_LOGI(TAG,
-                 "抬%s脚: LL=%d LF=%d RL=%d RF=%d | %s 在 %d<->%d 来回 %d 次，其余不动"
-                 "（幅度=%d 半程=%dms）",
-                 right ? "右" : "左",
-                 pose[LEFT_LEG], pose[LEFT_FOOT], pose[RIGHT_LEG], pose[RIGHT_FOOT],
-                 right ? "RF" : "LF", raise, kLiftFlatAngle, rep, a, t_half);
 
         otto_.SetRestState(false);       // 让随后的 Home() 不会误判"已在归位态"
 
-        // ① 先一次性摆到用户给的那组姿态
+        // ① 一次性建立"机身侧倾 + 抬起脚离地"这组姿态。
+        //    之后支撑脚角度 lean 再也不改，全程锁死。
+        pose[lean_idx] = lean;
+        pose[lift_idx] = raise;
         otto_.MoveServos(t, pose);
         vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
 
-        // ② 只让抬起侧脚踝来回 rep 次：放平 -> 抬起 算一次。
-        //    每次只改 pose[lift_idx]，其余 5 路数值原封不动。
+        ESP_LOGI(TAG,
+                 "抬%s脚: LL=%d LF=%d RL=%d RF=%d | 支撑侧倾斜 %d° 锁死，"
+                 "%s 在 %d<->%d 来回 %d 次，其余不动（幅度=%d 半程=%dms）",
+                 right ? "右" : "左",
+                 pose[LEFT_LEG], pose[LEFT_FOOT], pose[RIGHT_LEG], pose[RIGHT_FOOT],
+                 lean_delta, right ? "RF" : "LF", raise, kLiftFlatAngle, rep, a, t_half);
+
+        // ② 【只晃抬起的那个脚】放平 -> 抬起 算一次。
+        //    循环里只改 pose[lift_idx]，支撑脚 lean 与其余 4 路数值原封不动，
+        //    MoveServos 对它们写的是同一个角度，舵机不会真的动。
         for (int k = 0; k < rep; k++) {
             pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
             otto_.MoveServos(t_half, pose);
@@ -230,12 +255,10 @@ private:
             otto_.MoveServos(t_half, pose);
             vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
         }
-        // 【关键】结尾不再置 resting=true。
+        // 【关键】结尾不置 resting=true。
         // Otto 库的 Home() 开头通常有 `if (is_otto_resting_) return;`，
-        // 上一版在这里 SetRestState(true) 会让 ActionTask 随后的自动
-        // Home() 被直接跳过，机器人就停在 RF=60 的歪姿态上不归位 ——
-        // 看起来也像"抬脚动作没做完"。保持 false，让框架正常回中立。
-        // 开头那句 SetRestState(false) 已保证每次抬脚都不会被跳过。
+        // 置 true 会让 ActionTask 随后的自动 Home() 被跳过，机器人停在
+        // 歪姿态上不归位。保持 false，让框架正常回中立。
     }
 
     static void ActionTask(void* arg) {
@@ -484,11 +507,12 @@ private:
                                                    ClampGaitAmount(params.amount));
                             break;
                         case ACTION_TURN:
-                            // 【修复】原来把 amount 再除以 2，转身幅度只剩模型给的一半，
-                            // 表现就是"转身不到位"。防失稳已由 kServoLimitDegPerSec
-                            // 角速度限速器负责，不再靠砍幅度，让参数按官方语义生效。
+                            // 【对齐官网】Turn(steps, speed, direction, amount) 原样透传：
+                            //   · 不再把 amount 除以 2（原来转身只有一半幅度）
+                            //   · 不再用 ClampTurnSpeed 把 700 抬到 900
+                            // 防失稳交给逐位上电 + 300ms 回血 + 对称限幅，不靠砍参数。
                             controller->otto_.Turn(ClampStepCount(params.steps),
-                                                   ClampTurnSpeed(params.speed),
+                                                   ClampGaitSpeed(params.speed),
                                                    params.direction,
                                                    ClampGaitAmount(params.amount));
                             break;
@@ -988,6 +1012,8 @@ public:
                            "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；与抬脚同姿态)、"
                            "lift_left_foot(抬左脚，需steps/speed/amount)、lift_right_foot(抬右脚，与抬左脚角度左右对调，需steps/speed/amount)、"
                            "updown(上下运动，需steps/speed/amount)、whirlwind_leg(旋风腿，需steps/speed/amount)；"
+                           "【官网动作补齐】tiptoe_swing(踮脚摇摆)、jitter(抖动)、ascending_turn(上升转身)、"
+                           "crusaito(交叉步，需direction)、flapping(振翅，需direction)，均需steps/speed/amount；"
                            "固定动作：sit(坐下)、showcase(展示动作)、home(复位)；"
                            "手部动作(需手部舵机)：hands_up(举手，需speed/direction)、hands_down(放手，需speed/direction)、hand_wave(挥手，需direction)、"
                            "windmill(大风车，需steps/speed/amount)、takeoff(起飞，需steps/speed/amount)、fitness(健身，需steps/speed/amount)、"
@@ -1044,6 +1070,27 @@ public:
                                    return true;
                                } else if (action == "whirlwind_leg") {
                                    QueueAction(ACTION_WHIRLWIND_LEG, steps, speed, 0, amount);
+                                   return true;
+                               }
+                               // 【官网动作补齐】这 5 个在官网 switch 里写了 case，
+                               // 但官网 MCP 描述与映射都漏了注册，模型根本调不到。
+                               // 现按官网 case 的参数读法补齐，动作轨迹完全用库原生实现。
+                               else if (action == "tiptoe_swing") {
+                                   QueueAction(ACTION_TIPTOE_SWING, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "jitter") {
+                                   QueueAction(ACTION_JITTER, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "ascending_turn") {
+                                   QueueAction(ACTION_ASCENDING_TURN, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "crusaito") {
+                                   // 官网 case: Crusaito(steps, speed, amount, direction)
+                                   QueueAction(ACTION_CRUSAITO, steps, speed, direction, amount);
+                                   return true;
+                               } else if (action == "flapping") {
+                                   // 官网 case: Flapping(steps, speed, amount, direction)
+                                   QueueAction(ACTION_FLAPPING, steps, speed, direction, amount);
                                    return true;
                                }
                                // 固定动作
@@ -1122,7 +1169,7 @@ public:
                                    QueueAction(ACTION_MAGIC_CIRCLE, 1, 0, 0, 0);
                                    return true;
                                } else {
-                                   return "错误：无效的动作名称。可用动作：walk, turn, jump, swing, moonwalk, bend, shake_leg, lift_left_foot, lift_right_foot, updown, whirlwind_leg, sit, showcase, home, hands_up, hands_down, hand_wave, windmill, takeoff, fitness, greeting, shy, radio_calisthenics, magic_circle";
+                                   return "错误：无效的动作名称。可用动作：walk, turn, jump, swing, moonwalk, bend, shake_leg, lift_left_foot, lift_right_foot, updown, whirlwind_leg, tiptoe_swing, jitter, ascending_turn, crusaito, flapping, sit, showcase, home, hands_up, hands_down, hand_wave, windmill, takeoff, fitness, greeting, shy, radio_calisthenics, magic_circle";
                                }
                            });
 
