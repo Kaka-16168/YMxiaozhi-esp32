@@ -1,9 +1,12 @@
+/*
+    Otto机器人控制器 - MCP协议版本
+*/
+
 #include <cJSON.h>
 #include <esp_log.h>
+
 #include <cstdlib> 
 #include <cstring>
-#include <vector>
-#include <algorithm>
 
 #include "application.h"
 #include "board.h"
@@ -17,9 +20,36 @@
 
 #define TAG "OttoController"
 
-static const int kServoLimitDegPerSec = 90; 
+// ============================================================
+// 【温柔化参数】集中放这里，想更慢就调小数值
+// ============================================================
+// 舵机角速度上限（度/秒）。库默认 240，这里压到一半：
+// 任何动作的角度变化都被插值摊开，瞬时电流峰值随之下降，这是防卡死的根本手段。
+static const int kServoLimitDegPerSec = 70;  // 转圈圈也靠它减速，想更慢调 55~60
+
+// 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
+// 1200 → 2000，接近默认的一半速度。
+static const int kBootServoSpeedMs = 2000;
+// 开机归位：相邻两只舵机的时间间隔（毫秒）。
+// 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
+// 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
+// 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
 static const int kBootStaggerMs = 180;
+// 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
+
+// 步态参数：与官方文档默认值对齐（speed 默认 700 / amount 默认 30 / steps 1~100）。
+// 【重要】这里只做合法性兜底，不再把动作强行压慢——
+// 真正防死机的是上面的 kServoLimitDegPerSec 角速度限制器：它管住每个舵机的
+// degrees/sec，对 magic_circle / showcase 这类不走 speed 参数的固定动作同样生效。
+// 此前把 speed 下限抬到 1500、amount 压到 25、steps 封到 3，副作用是官方示例里的
+// speed=500~800、amount=80、steps=10 全被改写成另一个动作，表演幅度只剩三成。
+static const int kGaitSpeedMin = 100;     // 官方范围 100~3000，默认 700
+static const int kGaitSpeedMax = 3000;
+static const int kGaitAmountMax = 170;    // 官方范围 0~170，默认 30
+static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
+// 转身特有下限：官方 Turn 默认周期就是 2000ms，这里只兜住"过快"，不再叠加速率倍数
+static const int kTurnSpeedMin = 900;
 
 class OttoController {
 private:
@@ -28,7 +58,10 @@ private:
     QueueHandle_t action_queue_;
     bool has_hands_ = false;
     bool is_action_in_progress_ = false;
-    bool is_asleep_ = false;            
+    bool is_asleep_ = false;            // 软关机待机标志（舵机已停在中立姿态）
+    // 唤醒逐位归位任务是否在运行：防止连续两次"卡卡"起两个任务抢舵机。
+    // 默认成员初始化，不进初始化列表（避免 -Werror=reorder）。
+    bool wake_home_busy_ = false;
 
     struct OttoActionParams {
         int action_type;
@@ -36,132 +69,633 @@ private:
         int speed;
         int direction;
         int amount;
-        char servo_sequence_json[512];
+        char servo_sequence_json[512];  // 用于存储舵机序列的JSON字符串
     };
 
     enum ActionType {
-        ACTION_WALK = 1, ACTION_TURN = 2, ACTION_JUMP = 3, ACTION_SWING = 4,
-        ACTION_MOONWALK = 5, ACTION_BEND = 6, ACTION_SHAKE_LEG = 7,
-        ACTION_RADIO_CALISTHENICS = 26, ACTION_MAGIC_CIRCLE = 27, ACTION_UPDOWN = 8,
-        ACTION_TIPTOE_SWING = 9, ACTION_JITTER = 10, ACTION_ASCENDING_TURN = 11,
-        ACTION_CRUSAITO = 12, ACTION_FLAPPING = 13, ACTION_HANDS_UP = 14,
-        ACTION_HANDS_DOWN = 15, ACTION_HAND_WAVE = 16, ACTION_WINDMILL = 20,
-        ACTION_TAKEOFF = 21, ACTION_FITNESS = 22, ACTION_GREETING = 23,
-        ACTION_SHY = 24, ACTION_SIT = 25, ACTION_SHOWCASE = 28, ACTION_HOME = 17,
-        ACTION_SERVO_SEQUENCE = 18, ACTION_WHIRLWIND_LEG = 19
+        ACTION_WALK = 1,
+        ACTION_TURN = 2,
+        ACTION_JUMP = 3,
+        ACTION_SWING = 4,
+        ACTION_MOONWALK = 5,
+        ACTION_BEND = 6,
+        ACTION_SHAKE_LEG = 7,
+        ACTION_RADIO_CALISTHENICS = 26,  // 广播体操
+        ACTION_MAGIC_CIRCLE = 27,  // 爱的魔力转圈圈
+        ACTION_UPDOWN = 8,
+        ACTION_TIPTOE_SWING = 9,
+        ACTION_JITTER = 10,
+        ACTION_ASCENDING_TURN = 11,
+        ACTION_CRUSAITO = 12,
+        ACTION_FLAPPING = 13,
+        ACTION_HANDS_UP = 14,
+        ACTION_HANDS_DOWN = 15,
+        ACTION_HAND_WAVE = 16,
+        ACTION_WINDMILL = 20,  // 大风车
+        ACTION_TAKEOFF = 21,   // 起飞
+        ACTION_FITNESS = 22,   // 健身
+        ACTION_GREETING = 23,  // 打招呼
+        ACTION_SHY = 24,        // 害羞
+        ACTION_SIT = 25,  // 坐下
+        ACTION_SHOWCASE = 28,   // 展示动作
+        ACTION_HOME = 17,
+        ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
+        ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
+        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（与抬右脚严格镜像）
+        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（与抬左脚严格镜像）
     };
+
+    // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
+    // 统一取文件顶部的全局温柔化参数，避免两处定义不一致。
+
+    // ======== 【温柔化】步态参数钳制 ===========
+    // 不管模型传什么值，行走/转身一律被压进"慢速 + 小幅 + 少步"区间。
+    // 这是防卡死第二道闸：步子小、速度慢，单步落地的冲击电流和机身晃动都显著下降。
+    static int ClampGaitSpeed(int speed) {
+        if (speed < kGaitSpeedMin) return kGaitSpeedMin;
+        if (speed > kGaitSpeedMax) return kGaitSpeedMax;
+        return speed;
+    }
+    static int ClampGaitAmount(int amount) {
+        if (amount < 0) return 0;
+        if (amount > kGaitAmountMax) return kGaitAmountMax;
+        return amount;
+    }
+    // 转身比行走更容易失稳（双脚支撑面一直在切换），所以只设一个较保守的速度下限，
+    // 不再叠加倍数减速——倍数会让模型给的 speed 参数完全失去意义。幅度由调用方减半。
+    static int ClampTurnSpeed(int speed) {
+        if (speed < kTurnSpeedMin) return kTurnSpeedMin;
+        if (speed > kGaitSpeedMax) return kGaitSpeedMax;
+        return speed;
+    }
+
+    static int ClampStepCount(int steps) {
+        if (steps < 1) return 1;
+        if (steps > kStepCountMax) return kStepCountMax;
+        return steps;
+    }
+
+    // ======== 【镜像修复】左右舵机角度语义 ========
+    // Otto 库里右侧三个舵机是物理镜像安装的，角度语义与左侧正好相反：
+    //   左脚 lf: 0=向上, 90=水平, 180=向下
+    //   右脚 rf: 0=向下, 90=水平, 180=向上
+    //   左腿 ll: 0=外展, 180=内收 / 右腿 rl: 0=内收, 180=外展
+    // 因此"同一个逻辑角度"在右侧必须换算成 180 - a 才是真正的镜像。
+    // 之前直接把库函数 ShakeLeg(dir) 拿来用，它的左右分支并不严格对称；
+    // 自定义序列里写 {"lf":60} / {"rf":60} 也会变成一上一下而不是镜像。
+    static int MirrorForRight(int left_angle) {
+        int a = left_angle;
+        if (a < 0) a = 0;
+        if (a > 180) a = 180;
+        return 180 - a;
+    }
+
+    // 中立姿态（与 BootHomeSequence 的 kHomeAngle 完全一致）
+    static void FillHomeAngles(int out[SERVO_COUNT]) {
+        out[LEFT_LEG]   = 90;
+        out[RIGHT_LEG]  = 90;
+        out[LEFT_FOOT]  = 90;
+        out[RIGHT_FOOT] = 90;
+        out[LEFT_HAND]  = 45;
+        out[RIGHT_HAND] = MirrorForRight(45);   // 135
+    }
+
+    // 左右镜像的索引映射：腿↔腿、脚↔脚、手↔手
+    static int MirrorIndex(int i) {
+        switch (i) {
+            case LEFT_LEG:   return RIGHT_LEG;
+            case RIGHT_LEG:  return LEFT_LEG;
+            case LEFT_FOOT:  return RIGHT_FOOT;
+            case RIGHT_FOOT: return LEFT_FOOT;
+            case LEFT_HAND:  return RIGHT_HAND;
+            case RIGHT_HAND: return LEFT_HAND;
+            default:         return i;
+        }
+    }
+
+    // 把「以左抬脚为基准」的整套 6 路姿态，完整镜像成右抬脚。
+    // 不是只镜像抬脚那两只舵机 —— 支撑侧也必须一起翻过去，
+    // 否则右抬脚时身体倾斜方向还是朝左，动作就不像官网。
+    static void MirrorWholePose(const int in[SERVO_COUNT], int out[SERVO_COUNT]) {
+        for (int i = 0; i < SERVO_COUNT; i++) {
+            out[MirrorIndex(i)] = MirrorForRight(in[i]);
+        }
+    }
+
+    // 官网式抬脚：right=false 抬左脚，true 抬右脚。
+    //
+    // 【本次修复】用户反馈"另一边的脚没有一起倾斜一点角度，抬脚并没有
+    // 离地真正的抬脚效果"。上一版虽然给支撑侧加了角度，但两个毛病让
+    // 效果看不出来：
+    //   ① 倾斜量只有 a/2，且抬脚侧髋完全不动（保持 90），重心几乎没移；
+    //   ② 四段 MoveServos 连着跑、中间零停顿，离地姿态一闪而过，肉眼
+    //      根本来不及看到"脚离地"。
+    // 官网效果 = 明显侧倾 → 抬脚离地并【停住】→ 落脚 → 回正。
+    //
+    // 左侧基准姿态只定义一次，右侧用 MirrorWholePose() 把整套 6 路角度
+    // 完整镜像（不是只翻抬脚那两只），保证左右幅度、倾斜方向、手部配平
+    // 完全对称 —— 不会出现"抬左脚像抬脚、抬右脚像歪一下"。
+    //
+    // 若你的机械装配下身体倾斜方向反了（往抬脚侧倒而不是压向支撑侧），
+    // 把 kTiltSign 改成 -1 即可，不用动其余角度计算。
+    static constexpr int kTiltSign    = 1;
+    static constexpr int kLiftHoldMs  = 180;   // 离地保持时间，肉眼可见
+    static constexpr int kLeanRatioNum = 2;   // 支撑髋倾斜 = a * 2/3
+    static constexpr int kLeanRatioDen = 3;
+
+    void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
+        int a = ClampGaitAmount(amount);
+        if (a < 5) a = 5;
+        if (a > 45) a = 45;              // 抬脚幅度上限，保证站得稳
+        int t = ClampGaitSpeed(speed_ms);
+        if (t < 900) t = 900;            // 抬脚比行走更慢，避免机身晃
+        int rep = ClampStepCount(repeats);
+        if (rep > 3) rep = 3;            // 最多 3 次，防止累积漂移
+
+        int home[SERVO_COUNT];
+        FillHomeAngles(home);
+
+        // —— 以「抬左脚」为基准的左侧姿态 ——
+        // 抬脚侧：脚踝上勾 a 度、髋外展 a/3 度，把整条腿带起来
+        const int lf_up  = 90 - a;        // 左脚 0=向上，减小即脚尖上抬
+        const int ll_out = 90 - a / 3;    // 左腿 0=外展，减小即外展带髋
+        // 支撑侧：髋 + 脚踝同向偏转，身体压向右侧，抬脚侧自然离地
+        const int tilt     = kTiltSign * (a * kLeanRatioNum / kLeanRatioDen);
+        const int tilt_ank = kTiltSign * (a / 3);
+        const int hand_bal = a / 6;       // 双手同向轻摆配平
+
+        int lean_left[SERVO_COUNT];
+        int lift_left[SERVO_COUNT];
+        for (int i = 0; i < SERVO_COUNT; i++) {
+            lean_left[i] = home[i];
+            lift_left[i] = home[i];
+        }
+        // ① 重心侧倾：支撑侧（右髋 / 右脚踝）明显偏转；抬脚侧髋也略外展
+        //    一点配合离地，不再保持 90 度不动 —— 这是"另一边一起倾斜"的关键。
+        lean_left[RIGHT_LEG]  = 90 + tilt;
+        lean_left[RIGHT_FOOT] = 90 + tilt_ank;
+        lean_left[LEFT_LEG]   = 90 - a / 6;
+        // 双手整体同向轻摆配平。刻意【打破】home 的 45/135 镜像对：
+        // 镜像对在 MirrorWholePose() 下是不动点，若沿用镜像对，左右抬脚时
+        // 手部会完全一样；打破后整体镜像才会让双手随抬脚侧反向摆动。
+        lean_left[LEFT_HAND]  = 45 + hand_bal;
+        lean_left[RIGHT_HAND] = 135 + hand_bal;
+        // ② 抬脚离地：在 ① 基础上，抬脚侧脚踝上勾 + 髋外展
+        for (int i = 0; i < SERVO_COUNT; i++) lift_left[i] = lean_left[i];
+        lift_left[LEFT_FOOT] = lf_up;
+        lift_left[LEFT_LEG]  = ll_out;
+
+        int lean[SERVO_COUNT], lifted[SERVO_COUNT];
+        if (right) {
+            MirrorWholePose(lean_left, lean);
+            MirrorWholePose(lift_left, lifted);
+        } else {
+            for (int i = 0; i < SERVO_COUNT; i++) {
+                lean[i]   = lean_left[i];
+                lifted[i] = lift_left[i];
+            }
+        }
+
+        ESP_LOGI(TAG,
+                 "抬%s脚: 幅度=%d 侧倾=%d 周期=%dms 次数=%d | "
+                 "倾斜[ll=%d rl=%d lf=%d rf=%d] 离地[ll=%d rl=%d lf=%d rf=%d]",
+                 right ? "右" : "左", a, tilt, t, rep,
+                 lean[LEFT_LEG], lean[RIGHT_LEG], lean[LEFT_FOOT], lean[RIGHT_FOOT],
+                 lifted[LEFT_LEG], lifted[RIGHT_LEG],
+                 lifted[LEFT_FOOT], lifted[RIGHT_FOOT]);
+
+        const int t_lean = t / 2;
+        otto_.SetRestState(false);   // 让随后的 Home() 不会误判为"已在归位态"
+        for (int k = 0; k < rep; k++) {
+            otto_.MoveServos(t_lean, lean);              // ① 重心压向支撑侧
+            otto_.MoveServos(t, lifted);                 // ② 抬脚离地
+            vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));      // ★ 停住，脚离地才看得见
+            otto_.MoveServos(t_lean, lean);              // ③ 脚先落地
+            otto_.MoveServos(t_lean, home);              // ④ 重心回正
+        }
+        otto_.SetRestState(true);
+    }
 
     static void ActionTask(void* arg) {
         OttoController* controller = static_cast<OttoController*>(arg);
         OttoActionParams params;
+        // Otto::Init() already attached all servos. Re-attaching here configures the
+        // same LEDC channels and reserves the same GPIOs a second time, which can
+        // leave the servos without PWM.
 
         while (true) {
             if (xQueueReceive(controller->action_queue_, &params, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                ESP_LOGI(TAG, "【队列取动作】开始执行动作类型: %d", params.action_type);
-                PowerManager::PauseBatteryUpdate();  
+                ESP_LOGI(TAG, "执行动作: %d", params.action_type);
+                PowerManager::PauseBatteryUpdate();  // 动作开始时暂停电量更新
                 controller->is_action_in_progress_ = true;
-                
+                // 【防谎报完成】用"是否真的走过动作分支"作为产出标记。
+                // 这里刻意不调用 Otto 库的查询接口（不同版本接口不一致），
+                // 只靠自身的分支命中来判断，保证任何库版本都能编译。
+                bool produced_output = false;
                 if (params.action_type == ACTION_SERVO_SEQUENCE) {
+                    // 执行舵机序列（自编程）- 仅支持短键名格式
                     cJSON* json = cJSON_Parse(params.servo_sequence_json);
                     if (json != nullptr) {
+                        ESP_LOGD(TAG, "JSON解析成功，长度=%d", strlen(params.servo_sequence_json));
+                        // 使用短键名 "a" 表示动作数组
                         cJSON* actions = cJSON_GetObjectItem(json, "a");
                         if (cJSON_IsArray(actions)) {
                             int array_size = cJSON_GetArraySize(actions);
+                            ESP_LOGI(TAG, "执行舵机序列，共%d个动作", array_size);
+                            produced_output = (array_size > 0);
+                            
+                            // 获取序列执行完成后的延迟（短键名 "d"，顶层参数）
+                            int sequence_delay = 0;
+                            cJSON* delay_item = cJSON_GetObjectItem(json, "d");
+                            if (cJSON_IsNumber(delay_item)) {
+                                sequence_delay = delay_item->valueint;
+                                if (sequence_delay < 0) sequence_delay = 0;
+                            }
+                            
+                            // 初始化当前舵机位置（用于保持未指定的舵机位置）
+                            // 统一走 FillHomeAngles()：左右镜像的中立姿态只定义一份，
+                            // 不再在这里手写 45 / 180-45，避免日后两处不一致。
                             int current_positions[SERVO_COUNT];
-                            for (int j = 0; j < SERVO_COUNT; j++) current_positions[j] = 90;
-                            current_positions[LEFT_HAND] = 45;
-                            current_positions[RIGHT_HAND] = 180 - 45;
+                            FillHomeAngles(current_positions);
                             
                             for (int i = 0; i < array_size; i++) {
                                 cJSON* action_item = cJSON_GetArrayItem(actions, i);
                                 if (cJSON_IsObject(action_item)) {
-                                    cJSON* servos_item = cJSON_GetObjectItem(action_item, "s");
-                                    if (cJSON_IsObject(servos_item)) {
-                                        int servo_target[SERVO_COUNT];
-                                        for (int j = 0; j < SERVO_COUNT; j++) servo_target[j] = current_positions[j];
+                                    // 检查是否为振荡器模式（短键名 "osc"）
+                                    cJSON* osc_item = cJSON_GetObjectItem(action_item, "osc");
+                                    if (cJSON_IsObject(osc_item)) {
+                                        // 振荡器模式 - 使用Execute2，以绝对角度为中心振荡
+                                        int amplitude[SERVO_COUNT] = {0};
+                                        int center_angle[SERVO_COUNT] = {0};
+                                        double phase_diff[SERVO_COUNT] = {0};
+                                        int period = 300;  // 默认周期300毫秒
+                                        float steps = 8.0;  // 默认步数8.0
                                         
                                         const char* servo_names[] = {"ll", "rl", "lf", "rf", "lh", "rh"};
+                                        
+                                        // 读取振幅（短键名 "a"），默认0度
                                         for (int j = 0; j < SERVO_COUNT; j++) {
-                                            cJSON* servo_value = cJSON_GetObjectItem(servos_item, servo_names[j]);
-                                            if (cJSON_IsNumber(servo_value)) {
-                                                int position = servo_value->valueint;
-                                                if (position >= 0 && position <= 180) servo_target[j] = position;
+                                            amplitude[j] = 0;  // 默认振幅0度
+                                        }
+                                        cJSON* amp_item = cJSON_GetObjectItem(osc_item, "a");
+                                        if (cJSON_IsObject(amp_item)) {
+                                            for (int j = 0; j < SERVO_COUNT; j++) {
+                                                cJSON* amp_value = cJSON_GetObjectItem(amp_item, servo_names[j]);
+                                                if (cJSON_IsNumber(amp_value)) {
+                                                    int amp = amp_value->valueint;
+                                                    if (amp >= 10 && amp <= 90) {
+                                                        amplitude[j] = amp;
+                                                    }
+                                                }
                                             }
                                         }
                                         
-                                        // ===== 【核心修复】：底层重心自动补偿 =====
-                                        // 如果发现单脚抬得过高，自动让另一只脚/腿倾斜，防止摔倒
-                                        if (servo_target[LEFT_FOOT] < 60 && servo_target[RIGHT_FOOT] > 80) {
-                                            servo_target[RIGHT_FOOT] = 70; // 右脚脚尖下压支撑
-                                            if (servo_target[RIGHT_LEG] == 90) servo_target[RIGHT_LEG] = 105; // 右腿外展
-                                        } else if (servo_target[RIGHT_FOOT] > 120 && servo_target[LEFT_FOOT] < 100) {
-                                            servo_target[LEFT_FOOT] = 110; // 左脚脚尖下压支撑
-                                            if (servo_target[LEFT_LEG] == 90) servo_target[LEFT_LEG] = 75; // 左腿外展
+                                        // 读取中心角度（短键名 "o"，默认90度，绝对角度0-180度）
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            center_angle[j] = 90;  // 默认中心角度90度（中间位置）
                                         }
-                                        // ========================================
-
+                                        cJSON* center_item = cJSON_GetObjectItem(osc_item, "o");
+                                        if (cJSON_IsObject(center_item)) {
+                                            for (int j = 0; j < SERVO_COUNT; j++) {
+                                                cJSON* center_value = cJSON_GetObjectItem(center_item, servo_names[j]);
+                                                if (cJSON_IsNumber(center_value)) {
+                                                    int center = center_value->valueint;
+                                                    if (center >= 0 && center <= 180) {
+                                                        center_angle[j] = center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        
+                                        // 【镜像修复】左右腿脚同时大幅振荡时做【对称】限幅。
+                                        // 原实现只把 RIGHT_LEG / RIGHT_FOOT 清零，左侧照常全幅摆动 ——
+                                        // 这正是"右边腿脚没有左边有力、动作不到位"的直接元凶：
+                                        // 只要模型/文档示例给出左右相同的振幅，右侧就被静默砍成 0。
+                                        // 现在两侧一起限到同一上限，始终保持镜像、力矩对称。
+                                        const int kMaxSimultaneousAmp = 35;
+                                        if (amplitude[LEFT_LEG] > kMaxSimultaneousAmp &&
+                                            amplitude[RIGHT_LEG] > kMaxSimultaneousAmp) {
+                                            ESP_LOGW(TAG, "左右腿同时大幅振荡，对称限幅到 %d 度（原 %d/%d）",
+                                                     kMaxSimultaneousAmp, amplitude[LEFT_LEG], amplitude[RIGHT_LEG]);
+                                            amplitude[LEFT_LEG]  = kMaxSimultaneousAmp;
+                                            amplitude[RIGHT_LEG] = kMaxSimultaneousAmp;
+                                        }
+                                        if (amplitude[LEFT_FOOT] > kMaxSimultaneousAmp &&
+                                            amplitude[RIGHT_FOOT] > kMaxSimultaneousAmp) {
+                                            ESP_LOGW(TAG, "左右脚同时大幅振荡，对称限幅到 %d 度（原 %d/%d）",
+                                                     kMaxSimultaneousAmp, amplitude[LEFT_FOOT], amplitude[RIGHT_FOOT]);
+                                            amplitude[LEFT_FOOT]  = kMaxSimultaneousAmp;
+                                            amplitude[RIGHT_FOOT] = kMaxSimultaneousAmp;
+                                        }
+                                        
+                                        // 读取相位差（短键名 "ph"，单位为度，转换为弧度）
+                                        cJSON* phase_item = cJSON_GetObjectItem(osc_item, "ph");
+                                        if (cJSON_IsObject(phase_item)) {
+                                            for (int j = 0; j < SERVO_COUNT; j++) {
+                                                cJSON* phase_value = cJSON_GetObjectItem(phase_item, servo_names[j]);
+                                                if (cJSON_IsNumber(phase_value)) {
+                                                    // 将度数转换为弧度
+                                                    phase_diff[j] = phase_value->valuedouble * 3.141592653589793 / 180.0;
+                                                }
+                                            }
+                                        }
+                                        
+                                        // 读取周期（短键名 "p"），范围100-3000毫秒
+                                        cJSON* period_item = cJSON_GetObjectItem(osc_item, "p");
+                                        if (cJSON_IsNumber(period_item)) {
+                                            period = period_item->valueint;
+                                            if (period < 100) period = 100;
+                                            if (period > 3000) period = 3000;  // 与描述一致，限制3000毫秒
+                                        }
+                                        
+                                        // 读取周期数（短键名 "c"），范围0.1-20.0
+                                        cJSON* steps_item = cJSON_GetObjectItem(osc_item, "c");
+                                        if (cJSON_IsNumber(steps_item)) {
+                                            steps = (float)steps_item->valuedouble;
+                                            if (steps < 0.1) steps = 0.1;
+                                            if (steps > 20.0) steps = 20.0;  // 与描述一致，限制20.0
+                                        }
+                                        
+                                        // 执行振荡 - 使用Execute2，以绝对角度为中心
+                                        ESP_LOGI(TAG, "执行振荡动作%d: period=%d, steps=%.1f", i, period, steps);
+                                        controller->otto_.Execute2(amplitude, center_angle, period, phase_diff, steps);
+                                        
+                                        // 振荡后更新位置（使用center_angle作为最终位置）
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            current_positions[j] = center_angle[j];
+                                        }
+                                    } else {
+                                        // 普通移动模式
+                                        // 从当前位置数组复制，保持未指定的舵机位置
+                                        int servo_target[SERVO_COUNT];
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            servo_target[j] = current_positions[j];
+                                        }
+                                        
+                                        // 从JSON中读取舵机位置（短键名 "s"）
+                                        cJSON* servos_item = cJSON_GetObjectItem(action_item, "s");
+                                        if (cJSON_IsObject(servos_item)) {
+                                            // 短键名：ll/rl/lf/rf/lh/rh
+                                            const char* servo_names[] = {"ll", "rl", "lf", "rf", "lh", "rh"};
+                                            
+                                            for (int j = 0; j < SERVO_COUNT; j++) {
+                                                cJSON* servo_value = cJSON_GetObjectItem(servos_item, servo_names[j]);
+                                                if (cJSON_IsNumber(servo_value)) {
+                                                    int position = servo_value->valueint;
+                                                    // 限制位置范围在0-180度
+                                                    if (position >= 0 && position <= 180) {
+                                                        servo_target[j] = position;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                                                                                                    
+                                        // 获取移动速度（短键名 "v"，默认1000毫秒）
                                         int speed = 1000;
                                         cJSON* speed_item = cJSON_GetObjectItem(action_item, "v");
-                                        if (cJSON_IsNumber(speed_item)) speed = std::max(100, std::min(3000, speed_item->valueint));
+                                        if (cJSON_IsNumber(speed_item)) {
+                                            speed = speed_item->valueint;
+                                            if (speed < 100) speed = 100;  // 最小100毫秒
+                                            if (speed > 3000) speed = 3000;  // 最大3000毫秒
+                                        }
                                         
+                                        // 执行舵机移动
+                                        ESP_LOGI(TAG, "执行动作%d: ll=%d, rl=%d, lf=%d, rf=%d, v=%d",
+                                                 i, servo_target[LEFT_LEG], servo_target[RIGHT_LEG],
+                                                 servo_target[LEFT_FOOT], servo_target[RIGHT_FOOT], speed);
                                         controller->otto_.MoveServos(speed, servo_target);
-                                        for (int j = 0; j < SERVO_COUNT; j++) current_positions[j] = servo_target[j];
+                                        
+                                        // 更新当前位置数组，用于下一个动作
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            current_positions[j] = servo_target[j];
+                                        }
+                                    }
+                                    
+                                    // 获取动作后的延迟时间（短键名 "d"）
+                                    int delay_after = 0;
+                                    cJSON* delay_item = cJSON_GetObjectItem(action_item, "d");
+                                    if (cJSON_IsNumber(delay_item)) {
+                                        delay_after = delay_item->valueint;
+                                        if (delay_after < 0) delay_after = 0;
+                                    }
+                                    
+                                    // 动作后的延迟（最后一个动作后不延迟）
+                                    if (delay_after > 0 && i < array_size - 1) {
+                                        ESP_LOGI(TAG, "动作%d执行完成，延迟%d毫秒", i, delay_after);
+                                        vTaskDelay(pdMS_TO_TICKS(delay_after));
                                     }
                                 }
                             }
+                            
+                            // 序列执行完成后的延迟（用于序列之间的停顿）
+                            if (sequence_delay > 0) {
+                                // 检查队列中是否还有待执行的序列
+                                UBaseType_t queue_count = uxQueueMessagesWaiting(controller->action_queue_);
+                                if (queue_count > 0) {
+                                    ESP_LOGI(TAG, "序列执行完成，延迟%d毫秒后执行下一个序列（队列中还有%d个序列）", 
+                                             sequence_delay, queue_count);
+                                    vTaskDelay(pdMS_TO_TICKS(sequence_delay));
+                                }
+                            }
+                            // 释放JSON内存
+                            cJSON_Delete(json);
+                        } else {
+                            ESP_LOGE(TAG, "舵机序列格式错误: 'a'不是数组");
+                            cJSON_Delete(json);
                         }
-                        cJSON_Delete(json);
+                    } else {
+                        // 获取cJSON的错误信息
+                        const char* error_ptr = cJSON_GetErrorPtr();
+                        int json_len = strlen(params.servo_sequence_json);
+                        ESP_LOGE(TAG, "解析舵机序列JSON失败，长度=%d，错误位置: %s", json_len, 
+                                 error_ptr ? error_ptr : "未知");
+                        ESP_LOGE(TAG, "JSON内容: %s", params.servo_sequence_json);
                     }
                 } else {
+                    // 执行预定义动作
                     switch (params.action_type) {
-                        case ACTION_WALK: controller->otto_.Walk(params.steps, params.speed, params.direction, params.amount); break;
-                        case ACTION_TURN: controller->otto_.Turn(params.steps, params.speed, params.direction, params.amount / 2); break;
-                        case ACTION_JUMP: controller->otto_.Jump(params.steps, params.speed); break;
-                        case ACTION_SWING: controller->otto_.Swing(params.steps, params.speed, params.amount); break;
-                        case ACTION_MOONWALK: controller->otto_.Moonwalker(params.steps, params.speed, params.amount, params.direction); break;
-                        case ACTION_BEND: controller->otto_.Bend(params.steps, params.speed, params.direction); break;
-                        case ACTION_SHAKE_LEG: controller->otto_.ShakeLeg(params.steps, params.speed, params.direction); break;
-                        case ACTION_SIT: controller->otto_.Sit(); break;
-                        case ACTION_RADIO_CALISTHENICS: if (controller->has_hands_) controller->otto_.RadioCalisthenics(); break;
-                        case ACTION_MAGIC_CIRCLE: if (controller->has_hands_) controller->otto_.MagicCircle(); break;
-                        case ACTION_SHOWCASE: controller->otto_.Showcase(); break;
-                        case ACTION_UPDOWN: controller->otto_.UpDown(params.steps, params.speed, params.amount); break;
-                        case ACTION_TIPTOE_SWING: controller->otto_.TiptoeSwing(params.steps, params.speed, params.amount); break;
-                        case ACTION_JITTER: controller->otto_.Jitter(params.steps, params.speed, params.amount); break;
-                        case ACTION_ASCENDING_TURN: controller->otto_.AscendingTurn(params.steps, params.speed, params.amount); break;
-                        case ACTION_CRUSAITO: controller->otto_.Crusaito(params.steps, params.speed, params.amount, params.direction); break;
-                        case ACTION_FLAPPING: controller->otto_.Flapping(params.steps, params.speed, params.amount, params.direction); break;
-                        case ACTION_WHIRLWIND_LEG: controller->otto_.WhirlwindLeg(params.steps, params.speed, params.amount); break;
-                        case ACTION_HANDS_UP: if (controller->has_hands_) controller->otto_.HandsUp(params.speed, params.direction); break;
-                        case ACTION_HANDS_DOWN: if (controller->has_hands_) controller->otto_.HandsDown(params.speed, params.direction); break;
-                        case ACTION_HAND_WAVE: if (controller->has_hands_) controller->otto_.HandWave(params.direction); break;
-                        case ACTION_WINDMILL: if (controller->has_hands_) controller->otto_.Windmill(params.steps, params.speed, params.amount); break;
-                        case ACTION_TAKEOFF: if (controller->has_hands_) controller->otto_.Takeoff(params.steps, params.speed, params.amount); break;
-                        case ACTION_FITNESS: if (controller->has_hands_) controller->otto_.Fitness(params.steps, params.speed, params.amount); break;
-                        case ACTION_GREETING: if (controller->has_hands_) controller->otto_.Greeting(params.direction, params.steps); break;
-                        case ACTION_SHY: if (controller->has_hands_) controller->otto_.Shy(params.direction, params.steps); break;
-                        case ACTION_HOME: controller->otto_.Home(true); break;
+                        case ACTION_WALK:
+                            // 【温柔化】慢速 + 小幅 + 少步，落地冲击最小
+                            controller->otto_.Walk(ClampStepCount(params.steps),
+                                                   ClampGaitSpeed(params.speed),
+                                                   params.direction,
+                                                   ClampGaitAmount(params.amount));
+                            break;
+                        case ACTION_TURN:
+                            // 【修复】原来把 amount 再除以 2，转身幅度只剩模型给的一半，
+                            // 表现就是"转身不到位"。防失稳已由 kServoLimitDegPerSec
+                            // 角速度限速器负责，不再靠砍幅度，让参数按官方语义生效。
+                            controller->otto_.Turn(ClampStepCount(params.steps),
+                                                   ClampTurnSpeed(params.speed),
+                                                   params.direction,
+                                                   ClampGaitAmount(params.amount));
+                            break;
+                        case ACTION_JUMP:
+                            controller->otto_.Jump(params.steps, ClampGaitSpeed(params.speed));
+                            break;
+                        case ACTION_SWING:
+                            controller->otto_.Swing(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_MOONWALK:
+                            controller->otto_.Moonwalker(params.steps, ClampGaitSpeed(params.speed), params.amount,
+                                                         params.direction);
+                            break;
+                        case ACTION_BEND:
+                            controller->otto_.Bend(params.steps, ClampGaitSpeed(params.speed), params.direction);
+                            break;
+                        case ACTION_SHAKE_LEG:
+                            // 【镜像修复】不再用库内 ShakeLeg()：它的左右分支不对称，
+                            // 且 speed 未兜底，period 过小会瞬间跑完看着像"没动"。
+                            // 改由板级 LiftFoot() 按 direction 选左右并做严格镜像。
+                            controller->LiftFoot(params.direction < 0,
+                                                 params.amount > 0 ? params.amount : 30,
+                                                 ClampGaitSpeed(params.speed),
+                                                 params.steps);
+                            break;
+                        case ACTION_LIFT_LEFT_FOOT:
+                            controller->LiftFoot(false, params.amount, ClampGaitSpeed(params.speed), params.steps);
+                            break;
+                        case ACTION_LIFT_RIGHT_FOOT:
+                            controller->LiftFoot(true, params.amount, ClampGaitSpeed(params.speed), params.steps);
+                            break;
+                        case ACTION_SIT:
+                            controller->otto_.Sit();
+                            break;
+                        case ACTION_RADIO_CALISTHENICS:
+                            if (controller->has_hands_) {
+                                controller->otto_.RadioCalisthenics();
+                            }
+                            break;
+                        case ACTION_MAGIC_CIRCLE:
+                            if (controller->has_hands_) {
+                                controller->otto_.MagicCircle();
+                            }
+                            break;
+                        case ACTION_SHOWCASE:
+                            controller->otto_.Showcase();
+                            break;
+                        case ACTION_UPDOWN:
+                            controller->otto_.UpDown(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_TIPTOE_SWING:
+                            controller->otto_.TiptoeSwing(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_JITTER:
+                            controller->otto_.Jitter(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_ASCENDING_TURN:
+                            controller->otto_.AscendingTurn(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_CRUSAITO:
+                            controller->otto_.Crusaito(params.steps, ClampGaitSpeed(params.speed), params.amount,
+                                                       params.direction);
+                            break;
+                        case ACTION_FLAPPING:
+                            controller->otto_.Flapping(params.steps, ClampGaitSpeed(params.speed), params.amount,
+                                                       params.direction);
+                            break;
+                        case ACTION_WHIRLWIND_LEG:
+                            controller->otto_.WhirlwindLeg(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            break;
+                        case ACTION_HANDS_UP:
+                            if (controller->has_hands_) {
+                                controller->otto_.HandsUp(ClampGaitSpeed(params.speed), params.direction);
+                            }
+                            break;
+                        case ACTION_HANDS_DOWN:
+                            if (controller->has_hands_) {
+                                controller->otto_.HandsDown(ClampGaitSpeed(params.speed), params.direction);
+                            }
+                            break;
+                        case ACTION_HAND_WAVE:
+                            if (controller->has_hands_) {
+                                controller->otto_.HandWave( params.direction);
+                            }
+                            break;
+                        case ACTION_WINDMILL:
+                            if (controller->has_hands_) {
+                                controller->otto_.Windmill(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            }
+                            break;
+                        case ACTION_TAKEOFF:
+                            if (controller->has_hands_) {
+                                controller->otto_.Takeoff(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            }
+                            break;
+                        case ACTION_FITNESS:
+                            if (controller->has_hands_) {
+                                controller->otto_.Fitness(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            }
+                            break;
+                        case ACTION_GREETING:
+                            if (controller->has_hands_) {
+                                controller->otto_.Greeting(params.direction, params.steps);
+                            }
+                            break;
+                        case ACTION_SHY:
+                            if (controller->has_hands_) {
+                                controller->otto_.Shy(params.direction, params.steps);
+                            }
+                            break;
+                        case ACTION_HOME:
+                            controller->otto_.Home(true);
+                            break;
                     }
-                    if(params.action_type != ACTION_SIT && params.action_type != ACTION_HOME && params.action_type != ACTION_SERVO_SEQUENCE){
-                        if (uxQueueMessagesWaiting(controller->action_queue_) == 0) {
-                            controller->otto_.Home(params.action_type != ACTION_HANDS_UP);
+                    if(params.action_type != ACTION_SIT){
+                        if (params.action_type != ACTION_HOME && params.action_type != ACTION_SERVO_SEQUENCE) {
+                            UBaseType_t pending_actions =
+                                uxQueueMessagesWaiting(controller->action_queue_);
+                            // 如果后面还有动作，先不归位，避免“动作末尾急停+马上再启动”
+                            if (pending_actions == 0) {
+                                controller->otto_.Home(params.action_type != ACTION_HANDS_UP);
+                            }
                         }
                     }
                 }
-                
+                // 非序列动作只要进了 switch 就算已下发（序列动作看上面 array_size）
+                if (!produced_output) {
+                    produced_output = (params.action_type != ACTION_SERVO_SEQUENCE);
+                }
                 controller->is_action_in_progress_ = false;
-                PowerManager::ResumeBatteryUpdate();  
-                vTaskDelay(pdMS_TO_TICKS(300)); 
+                PowerManager::ResumeBatteryUpdate();  // 动作结束时恢复电量更新
+
+                if (!produced_output) {
+                    // 序列 JSON 解析失败/空数组：明确报错，不让模型以为做完了
+                    ESP_LOGE(TAG,
+                             "[异常] 动作 %d 未产生任何舵机输出（序列 JSON 解析失败或为空），"
+                             "请检查 sequence 格式", params.action_type);
+                } else {
+                    ESP_LOGI(TAG, "动作 %d 执行完成", params.action_type);
+                }
+
+                // 【回血时间】20ms -> 300ms。
+                // 大模型常连续下发动作（先走两步、再转个圈），原来两个动作
+                // 之间只歇 20ms，电源电压来不及从舵机启动浪涌里恢复，
+                // 连续动作叠加很容易把 5V 拉塌触发 Brownout 复位。
+                // 300ms 给电源留出喘息；队列里还有动作时也照样等，
+                // 宁可整体慢一点，也不让板子重启。
+                vTaskDelay(pdMS_TO_TICKS(300));
             }
         }
     }
 
+    // 【修复3】不阻塞的入队：队列满时丢最旧的一条再发，绝不在 MCP 调用线程里
+    // 用 portMAX_DELAY 死等。原来两处 QueueAction 都带 portMAX_DELAY，
+    // 一旦 ActionTask 卡住或队列被塞满（10 条），调用线程就永久挂起——
+    // 表现正是"动作/闹钟/关机下完指令后毫无反应"。
     bool EnqueueOrDrop(OttoActionParams& params) {
-        if (action_queue_ == nullptr) return false;
+        if (action_queue_ == nullptr) {
+            return false;
+        }
         if (xQueueSend(action_queue_, &params, 0) != pdTRUE) {
             OttoActionParams dropped;
-            if (xQueueReceive(action_queue_, &dropped, 0) == pdTRUE) {}
-            if (xQueueSend(action_queue_, &params, 0) != pdTRUE) return false;
+            if (xQueueReceive(action_queue_, &dropped, 0) == pdTRUE) {
+                ESP_LOGW(TAG, "动作队列已满，丢弃最旧一条（type=%d）让位", dropped.action_type);
+            }
+            if (xQueueSend(action_queue_, &params, 0) != pdTRUE) {
+                ESP_LOGE(TAG, "动作入队失败，本次指令被丢弃（type=%d）", params.action_type);
+                return false;
+            }
         }
         StartActionTaskIfNeeded();
         return true;
@@ -169,222 +703,784 @@ private:
 
     void StartActionTaskIfNeeded() {
         if (action_task_handle_ == nullptr) {
-            xTaskCreate(ActionTask, "otto_action", 1024 * 3, this, configMAX_PRIORITIES - 1, &action_task_handle_);
+            xTaskCreate(ActionTask, "otto_action", 1024 * 3, this, configMAX_PRIORITIES - 1,
+                        &action_task_handle_);
         }
     }
 
     void QueueAction(int action_type, int steps, int speed, int direction, int amount) {
+        // 【关机 = 真正断电】软关机后舵机停在中位，任何动作都不该再让它们动。
+        // 原来 is_asleep_ 只是个标志、没人检查：关机后模型若再下一条动作，
+        // 舵机照样会转，用户看到的就是"说关机了机器人还在动"。
+        // 唤醒路径（Wakeup / 闹钟恢复）会先把 is_asleep_ 清掉，动作自然恢复。
+        if (is_asleep_) {
+            ESP_LOGW(TAG, "软关机中，忽略动作 %d（喊“卡卡”唤醒后再下发）", action_type);
+            return;
+        }
+
+        // 检查手部动作
         if ((action_type >= ACTION_HANDS_UP && action_type <= ACTION_HAND_WAVE) || 
             (action_type == ACTION_WINDMILL) || (action_type == ACTION_TAKEOFF) || 
             (action_type == ACTION_FITNESS) || (action_type == ACTION_GREETING) ||
             (action_type == ACTION_SHY) || (action_type == ACTION_RADIO_CALISTHENICS) ||
             (action_type == ACTION_MAGIC_CIRCLE)) {
-            if (!has_hands_) return;
+            if (!has_hands_) {
+                ESP_LOGW(TAG, "尝试执行手部动作，但机器人没有配置手部舵机");
+                return;
+            }
         }
+
+        ESP_LOGI(TAG, "动作控制: 类型=%d, 步数=%d, 速度=%d, 方向=%d, 幅度=%d", action_type, steps,
+                 speed, direction, amount);
+
         OttoActionParams params = {action_type, steps, speed, direction, amount, ""};
-        EnqueueOrDrop(params);
+        EnqueueOrDrop(params);   // 【修复3】不阻塞，队列满则丢最旧
     }
 
     void QueueServoSequence(const char* servo_sequence_json) {
-        if (servo_sequence_json == nullptr) return;
+        if (servo_sequence_json == nullptr) {
+            ESP_LOGE(TAG, "序列JSON为空");
+            return;
+        }
+        
         int input_len = strlen(servo_sequence_json);
-        if (input_len >= 512 || input_len == 0) return;
+        const int buffer_size = 512;  // servo_sequence_json数组大小
+        ESP_LOGI(TAG, "队列舵机序列，输入长度=%d，缓冲区大小=%d", input_len, buffer_size);
+        
+        if (input_len >= buffer_size) {
+            ESP_LOGE(TAG, "JSON字符串太长！输入长度=%d，最大允许=%d", input_len, buffer_size - 1);
+            return;
+        }
+        
+        if (input_len == 0) {
+            ESP_LOGW(TAG, "序列JSON为空字符串");
+            return;
+        }
+        
         OttoActionParams params = {ACTION_SERVO_SEQUENCE, 0, 0, 0, 0, ""};
-        strncpy(params.servo_sequence_json, servo_sequence_json, 511);
-        params.servo_sequence_json[511] = '\0';
-        EnqueueOrDrop(params);
+        // 复制JSON字符串到结构体中（限制长度）
+        strncpy(params.servo_sequence_json, servo_sequence_json, sizeof(params.servo_sequence_json) - 1);
+        params.servo_sequence_json[sizeof(params.servo_sequence_json) - 1] = '\0';
+        
+        ESP_LOGD(TAG, "序列已加入队列: %s", params.servo_sequence_json);
+        
+        EnqueueOrDrop(params);   // 【修复3】不阻塞，队列满则丢最旧
+    }
+
+    void LoadTrimsFromNVS() {
+        Settings settings("otto_trims", false);
+
+        int left_leg = settings.GetInt("left_leg", 0);
+        int right_leg = settings.GetInt("right_leg", 0);
+        int left_foot = settings.GetInt("left_foot", 0);
+        int right_foot = settings.GetInt("right_foot", 0);
+        int left_hand = settings.GetInt("left_hand", 0);
+        int right_hand = settings.GetInt("right_hand", 0);
+
+        ESP_LOGI(TAG, "从NVS加载微调设置: 左腿=%d, 右腿=%d, 左脚=%d, 右脚=%d, 左手=%d, 右手=%d",
+                 left_leg, right_leg, left_foot, right_foot, left_hand, right_hand);
+
+        otto_.SetTrims(left_leg, right_leg, left_foot, right_foot, left_hand, right_hand);
     }
 
 public:
     OttoController(const HardwareConfig& hw_config) {
-        otto_.Init(hw_config.left_leg_pin, hw_config.right_leg_pin,
-                   hw_config.left_foot_pin, hw_config.right_foot_pin,
-                   hw_config.left_hand_pin, hw_config.right_hand_pin);
+        otto_.Init(
+            hw_config.left_leg_pin,
+            hw_config.right_leg_pin,
+            hw_config.left_foot_pin,
+            hw_config.right_foot_pin,
+            hw_config.left_hand_pin,
+            hw_config.right_hand_pin
+        );
+
         has_hands_ = (hw_config.left_hand_pin != GPIO_NUM_NC && hw_config.right_hand_pin != GPIO_NUM_NC);
+        ESP_LOGI(TAG, "Otto机器人初始化%s手部舵机", has_hands_ ? "带" : "不带");
+
+        // 【温柔化】开启舵机角速度限制：库内每次写角度都会按该速率插值推进，
+        // 等于给所有动作（归位/行走/转身/招手）套了一层全局减速带。
         otto_.EnableServoLimit(kServoLimitDegPerSec);
+        ESP_LOGI(TAG, "舵机限速已开启: %d 度/秒", kServoLimitDegPerSec);
+        ESP_LOGI(TAG, "舵机引脚配置: LL=%d, RL=%d, LF=%d, RF=%d, LH=%d, RH=%d",
+                 hw_config.left_leg_pin, hw_config.right_leg_pin,
+                 hw_config.left_foot_pin, hw_config.right_foot_pin,
+                 hw_config.left_hand_pin, hw_config.right_hand_pin);
+
+        LoadTrimsFromNVS();
+
         action_queue_ = xQueueCreate(10, sizeof(OttoActionParams));
-        StartActionTaskIfNeeded(); 
+
+        // 【重要】构造函数里【不】做逐舵机归位：
+        // 真正启动归位的是 otto_robot.cc 阶段3 的 BootHomeSequence()，
+        // 它等首帧上屏 + 画面稳 500ms 之后才跑。
+        // 若在这里再跑一遍，6 个舵机会被连续上电两次 —— 第二次叠加在第一次
+        // 尚未衰减的浪涌上，直接触发 Brownout 复位（日志里那行
+        // "Browmout detector was triggered" 就是这么来的）。
+
         RegisterMcpTools();
     }
 
-    void RequestHome() { QueueAction(ACTION_HOME, 1, 1000, 1, 0); }
+    // ======== 新增：供 OttoRobot 软关机调用的归位接口 ========
+    // 作为成员方法，可访问本类 private 的 QueueAction 与 ACTION_HOME 枚举
+    void RequestHome() {
+        QueueAction(ACTION_HOME, 1, 1000, 1, 0);
+        ESP_LOGI(TAG, "已请求 Otto 归位到中立姿态");
+    }
 
+    // ======== 新增：温柔招手（闹钟互动用）========
+    // 幅度压小、速度放慢，只动手部舵机，腿脚全部锁在 90 度不动，站得稳也不吓人。
+    // direction: 1=右手主导，-1=左手主导
+    void RequestGentleWave(int direction) {
+        if (!has_hands_) {
+            ESP_LOGW(TAG, "无手部舵机，温柔招手降级为原地轻晃");
+            // 没有手就只做一个极小幅度的身体轻晃，不做大幅动作
+            QueueAction(ACTION_SWING, 2, 1600, 0, 12);
+            return;
+        }
+        if (direction == 0) direction = 1;
+        // steps=2 只摆两个来回，speed=1500 慢速，amount=35 小幅度
+        QueueAction(ACTION_GREETING, 2, 1500, direction, 0);
+    }
+
+    // ======== 软关机：舵机停在中立姿态 ========
+    // ★【修复】不再调用 otto_.DetachServos() ★
+    // 原实现 Sleep() detach、Wakeup() attach 来回切。日志里唤醒时连着 6 行
+    //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
+    // 说明 DetachServos() 只停了 PWM，GPIO 与 LEDC 通道配置仍被 LEDC reserve；
+    // 再 AttachServos() 对同一批 GPIO 二次 ledc_channel_config 就报冲突，
+    // 通道可能被置为无效 —— 这正是"唤醒后所有动作右边腿脚不动"的根源。
+    //
+    // 现在关机前已由 HomeBeforeSleep() 逐位归位到中位，舵机空载保持电流很小；
+    // 这里只清队列 + 置睡眠标志，【不碰 LEDC 通道】，唤醒时 PWM 一直有效，
+    // 不需要任何 attach 恢复动作，动作立刻就能做。
+    // 屏幕背光与 MCU 才是关机后的主要功耗，这点保持电流可忽略。
     void Sleep() {
+        // 不销毁 ActionTask、不重建 action_queue_：队列和任务在构造函数里
+        // 创建一次并长期存活，中途销毁会让 ActionTask 拿到野句柄。
         xQueueReset(action_queue_);
         is_action_in_progress_ = false;
-        otto_.Home(true); // 阻塞式慢慢归位
         is_asleep_ = true;
-        otto_.DetachServos(); // 归位后断电
         otto_.SetRestState(false);
+        ESP_LOGI(TAG, "软关机：舵机停在中立姿态（不 detach，唤醒后 PWM 直接可用）");
     }
 
+    // ======== 从软关机恢复 ========
+    // ★【修复】绝不调用 otto_.AttachServos() ★
+    // 日志铁证：唤醒时连着 6 行
+    //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
+    // 这 6 个正是 Init() 已配置过的舵机脚。DetachServos() 只做 ledc_stop
+    // （停 PWM），GPIO 与 LEDC 通道配置仍被 reserve；再 AttachServos() 就是
+    // 对同一批 GPIO 二次 ledc_channel_config，通道可能被置为无效 ——
+    // 结果就是"唤醒后所有动作右边腿脚不动"。
+    //
+    // 所以 Wakeup() 只做一件事：解除待机闸门（QueueAction 在 is_asleep_
+    // 时会拒绝动作）。PWM 通道一直有效，不需要任何 attach 恢复。
+    // 归位交给调用方决定：
+    //   · 语音唤醒软关机 → 再调 WakeHomeSequence() 做开机式逐位归位
+    //   · self.otto.wake / 闹钟恢复 → 只清标志即可，随后动作立刻可用
     void Wakeup() {
-        if (!is_asleep_) return;
+        const bool was_asleep = is_asleep_;
         is_asleep_ = false;
-        otto_.AttachServos(); // 重新通电
-        StartActionTaskIfNeeded();
-        QueueAction(ACTION_HOME, 1, kHomeSettleSpeedMs, 1, 0);
+        otto_.SetRestState(false);       // 防止后续 Home() 误判"已在归位态"
+        StartActionTaskIfNeeded();       // 幂等，任务还在时什么都不做
+        if (was_asleep) {
+            ESP_LOGI(TAG, "舵机已从待机恢复通电（PWM 保持有效，不重复 attach）");
+        }
     }
 
-    void BootHomeSequence() {
-        static const int kHomeAngle[SERVO_COUNT] = {90, 90, 90, 90, 45, 135};
+    // 唤醒归位任务入口（static：符合 TaskFunction_t 的纯 C 函数指针签名）
+    static void WakeHomeTaskEntry(void* arg) {
+        struct Guard {
+            ~Guard() { vTaskDelete(NULL); }
+        } guard;
+        auto* self = static_cast<OttoController*>(arg);
+        if (self == nullptr) return;
+        // 若还有残留动作在跑，先等它收尾（最多 1 秒），避免和归位抢舵机
+        for (int i = 0; i < 20 && self->is_action_in_progress_; i++) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        self->HomeServosStaggered("唤醒");
+        self->wake_home_busy_ = false;
+        ESP_LOGI(TAG, "唤醒完成：屏幕已亮、6 路舵机逐位复位，达到开机效果");
+    }
+
+    // 【按需求】语音唤醒软关机后，走与开机完全相同的逐位错峰归位：
+    // 亮屏 -> 6 个舵机逐个复位 -> 姿态回到中立，视觉与体感等同重新开机。
+    // 放在独立任务里，不阻塞亮屏和唤醒词回调。
+    void WakeHomeSequence() {
+        if (wake_home_busy_) {
+            ESP_LOGW(TAG, "唤醒归位已在进行中，跳过重复调用");
+            return;
+        }
+        if (action_queue_ != nullptr) {
+            xQueueReset(action_queue_);   // 丢掉关机期间不可能存在的残留动作
+        }
+        wake_home_busy_ = true;
+        const BaseType_t rc = xTaskCreate(&OttoController::WakeHomeTaskEntry,
+                                          "otto_wake_home", 3072, this, 3, nullptr);
+        if (rc != pdPASS) {
+            wake_home_busy_ = false;
+            ESP_LOGE(TAG, "唤醒归位任务创建失败");
+            return;
+        }
+        ESP_LOGI(TAG, "唤醒：开始开机式逐位错峰归位（独立任务，不阻塞亮屏）");
+    }
+
+    // 是否有手部舵机（otto_robot.cc 决定招手方式时用）
+    bool HasHands() const { return has_hands_; }
+
+    // ======== 逐舵机错峰归位（开机 / 关机共用）========
+    // 不走动作队列：一次只让一个舵机转动，把电流峰值限制在单只舵机范围内。
+    // 中立姿态统一由 FillHomeAngles() 给出，左右严格镜像，不再各写一份数组。
+    void HomeServosStaggered(const char* reason) {
+        static const char* kNames[SERVO_COUNT] = {"左腿", "右腿", "左脚", "右脚", "左手", "右手"};
+        int home[SERVO_COUNT];
+        FillHomeAngles(home);
+
+        ESP_LOGI(TAG, "%s舵机逐位归位开始（间隔 %dms）", reason, kBootStaggerMs);
+
+        // attach / PWM 起振后先静默 300ms，让充电尖峰衰减再逐只转动，
+        // 避免"尖峰叠尖峰"触发 Brownout。
         vTaskDelay(pdMS_TO_TICKS(300));
+
+        int moved = 0;
+        const int total = has_hands_ ? 6 : 4;
         for (int i = 0; i < SERVO_COUNT; i++) {
-            if ((i == LEFT_HAND || i == RIGHT_HAND) && !has_hands_) continue;
-            otto_.MoveSingle(kHomeAngle[i], i);
+            // 手部舵机未配置时跳过，避免驱动 NC 引脚
+            if ((i == LEFT_HAND || i == RIGHT_HAND) && !has_hands_) {
+                continue;
+            }
+            otto_.MoveSingle(home[i], i);
+            ESP_LOGI(TAG, "  [%d/%d] %s -> %d 度", ++moved, total, kNames[i], home[i]);
             vTaskDelay(pdMS_TO_TICKS(kBootStaggerMs));
         }
+
+        // 与 Otto 库内部的 resting 状态对齐，否则后续 Home() 可能判断成
+        // "已在 resting 状态"而直接跳过，导致姿态和实际位置脱节。
         otto_.SetRestState(true);
+        vTaskDelay(pdMS_TO_TICKS(150));               // 等最后一个舵机到位再放手
+        ESP_LOGI(TAG, "%s舵机逐位归位结束", reason);
     }
 
-    void GentleWave() { QueueAction(ACTION_GREETING, 2, 1500, 1, 0); }
+    // ======== 【优化 1】开机逐舵机归位 ===========
+    void BootHomeSequence() {
+        HomeServosStaggered("开机");
+    }
+
+    // ======== 【关机修复】下电前先逐个归位 ===========
+    // 原来 EnterSoftShutdown() 同步就把背光调 0，然后后台任务直接收尾，
+    // 舵机停在最后一个动作的任意姿态上 —— 用户看到的就是"还没复位就黑屏了"。
+    // 现在由板级先调本函数：清队列 → 等当前动作收尾 → 逐舵机错峰归位，
+    // 全程保持亮屏；归位返回后才允许关屏 + 进入待机。
+    void HomeBeforeSleep() {
+        if (is_asleep_) {
+            ESP_LOGW(TAG, "舵机已在待机，跳过关机归位");
+            return;
+        }
+        // 1. 丢掉队列里积压的动作，别让它们在归位过程中插进来
+        if (action_queue_ != nullptr) {
+            xQueueReset(action_queue_);
+        }
+        // 2. 等正在跑的动作自然结束（最多 3 秒），避免和归位并发抢舵机
+        for (int i = 0; i < 30 && is_action_in_progress_; i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (is_action_in_progress_) {
+            ESP_LOGW(TAG, "关机归位：动作未在 3s 内收尾，继续归位");
+        }
+        // 3. 逐舵机错峰归位到中立姿态
+        HomeServosStaggered("关机");
+    }
+
+    // ======== 【优化 2】温柔招手 ===========
+    // 有手：单次小幅度慢速挥手；无手：极小幅度身体轻晃（不会报错）
+    void GentleWave() {
+        RequestGentleWave(1);
+    }
+
+    // ======== 状态与队列控制 ===========
     bool IsBusy() const { return is_action_in_progress_; }
-    void ClearActionQueue() { if (action_queue_ != nullptr) xQueueReset(action_queue_); }
+
+    // 丢掉排队中还没执行的动作（闹钟连播被打断时用，避免攒着一股脑补播）
+    void ClearActionQueue() {
+        if (action_queue_ != nullptr) {
+            xQueueReset(action_queue_);
+        }
+    }
+
+    // 舵机是否处于软关机待机（背光恢复需要等归位完成，靠这个判断）
     bool IsAsleep() const { return is_asleep_; }
 
     void RegisterMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        std::vector<Property> action_props;
-        action_props.emplace_back("action", kPropertyTypeString, "sit");
-        action_props.emplace_back("steps", kPropertyTypeInteger, 3, 1, 100);
-        action_props.emplace_back("speed", kPropertyTypeInteger, 700, 100, 3000);
-        action_props.emplace_back("direction", kPropertyTypeInteger, 1, -1, 1);
-        action_props.emplace_back("amount", kPropertyTypeInteger, 30, 0, 170);
-        action_props.emplace_back("arm_swing", kPropertyTypeInteger, 50, 0, 170);
+        ESP_LOGI(TAG, "开始注册MCP工具...");
 
-        mcp_server.AddTool("self.otto.action", 
-            "执行动作。action: 动作名称；direction: 方向(1=前/左, -1=后/右); steps: 步数(1-100); speed: 速度(100-3000); amount: 幅度(0-170)。"
-            "基础动作：walk(走)、turn(转)、jump(跳)、swing(摇摆)、moonwalk(太空步)、bend(弯曲)、shake_leg(摇腿)、updown(上下)、whirlwind_leg(旋风腿)；"
-            "固定动作：sit(坐)、showcase(展示)、home(复位)；"
-            "手部动作：hands_up(举手)、hands_down(放手)、hand_wave(挥手)、windmill(大风车)、takeoff(起飞)、fitness(健身)、greeting(打招呼)、shy(害羞)、radio_calisthenics(体操)、magic_circle(转圈圈)。", 
-            PropertyList(action_props), 
-            [this](const PropertyList& properties) -> ReturnValue {
-                std::string action = properties["action"].value<std::string>();
-                int steps = properties["steps"].value<int>();
-                int speed = properties["speed"].value<int>();
-                int direction = properties["direction"].value<int>();
-                int amount = properties["amount"].value<int>();
-                int arm_swing = properties["arm_swing"].value<int>();
+        // 统一动作工具（除了舵机序列外的所有动作）
+        mcp_server.AddTool("self.otto.action",
+                           "执行机器人动作。action: 动作名称；根据动作类型提供相应参数：direction: 方向，1=前进/左转，-1=后退/右转；0=左右同时"
+                           "steps: 动作步数，1-100；speed: 动作速度，100-3000，数值越小越快；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
+                           "基础动作：walk(行走，需steps/speed/direction/arm_swing)、turn(转身，需steps/speed/direction/arm_swing)、jump(跳跃，需steps/speed)、"
+                           "swing(摇摆，需steps/speed/amount)、moonwalk(太空步，需steps/speed/direction/amount)、bend(弯曲，需steps/speed/direction)、"
+                           "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；左右严格镜像)、"
+                           "lift_left_foot(抬左脚，需steps/speed/amount)、lift_right_foot(抬右脚，与抬左脚完全镜像，需steps/speed/amount)、"
+                           "updown(上下运动，需steps/speed/amount)、whirlwind_leg(旋风腿，需steps/speed/amount)；"
+                           "固定动作：sit(坐下)、showcase(展示动作)、home(复位)；"
+                           "手部动作(需手部舵机)：hands_up(举手，需speed/direction)、hands_down(放手，需speed/direction)、hand_wave(挥手，需direction)、"
+                           "windmill(大风车，需steps/speed/amount)、takeoff(起飞，需steps/speed/amount)、fitness(健身，需steps/speed/amount)、"
+                           "greeting(打招呼，需direction/steps)、shy(害羞，需direction/steps)、radio_calisthenics(广播体操)、magic_circle(爱的魔力转圈圈)",
+                           PropertyList({
+                               Property("action", kPropertyTypeString, "sit"),
+                               Property("steps", kPropertyTypeInteger, 3, 1, 100),
+                               Property("speed", kPropertyTypeInteger, 700, 100, 3000),
+                               Property("direction", kPropertyTypeInteger, 1, -1, 1),
+                               Property("amount", kPropertyTypeInteger, 30, 0, 170),
+                               Property("arm_swing", kPropertyTypeInteger, 50, 0, 170)
+                           }),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               std::string action = properties["action"].value<std::string>();
+                               // 所有参数都有默认值，直接访问即可
+                               int steps = properties["steps"].value<int>();
+                               int speed = properties["speed"].value<int>();
+                               int direction = properties["direction"].value<int>();
+                               int amount = properties["amount"].value<int>();
+                               int arm_swing = properties["arm_swing"].value<int>();
 
-                if (action == "walk") { QueueAction(ACTION_WALK, steps, speed, direction, arm_swing); return true; }
-                else if (action == "turn") { QueueAction(ACTION_TURN, steps, speed, direction, arm_swing); return true; }
-                else if (action == "jump") { QueueAction(ACTION_JUMP, steps, speed, 0, 0); return true; }
-                else if (action == "swing") { QueueAction(ACTION_SWING, steps, speed, 0, amount); return true; }
-                else if (action == "moonwalk") { QueueAction(ACTION_MOONWALK, steps, speed, direction, amount); return true; }
-                else if (action == "bend") { QueueAction(ACTION_BEND, steps, speed, direction, 0); return true; }
-                else if (action == "shake_leg") { QueueAction(ACTION_SHAKE_LEG, steps, speed, direction, 0); return true; }
-                else if (action == "updown") { QueueAction(ACTION_UPDOWN, steps, speed, 0, amount); return true; }
-                else if (action == "whirlwind_leg") { QueueAction(ACTION_WHIRLWIND_LEG, steps, speed, 0, amount); return true; }
-                else if (action == "sit") { QueueAction(ACTION_SIT, 1, 0, 0, 0); return true; }
-                else if (action == "showcase") { QueueAction(ACTION_SHOWCASE, 1, 0, 0, 0); return true; }
-                else if (action == "home") { QueueAction(ACTION_HOME, 1, 1000, 1, 0); return true; }
-                else if (action == "hands_up") { QueueAction(ACTION_HANDS_UP, 1, speed, direction, 0); return true; }
-                else if (action == "hands_down") { QueueAction(ACTION_HANDS_DOWN, 1, speed, direction, 0); return true; }
-                else if (action == "hand_wave") { QueueAction(ACTION_HAND_WAVE, 1, 0, 0, direction); return true; }
-                else if (action == "windmill") { QueueAction(ACTION_WINDMILL, steps, speed, 0, amount); return true; }
-                else if (action == "takeoff") { QueueAction(ACTION_TAKEOFF, steps, speed, 0, amount); return true; }
-                else if (action == "fitness") { QueueAction(ACTION_FITNESS, steps, speed, 0, amount); return true; }
-                else if (action == "greeting") { QueueAction(ACTION_GREETING, steps, 0, direction, 0); return true; }
-                else if (action == "shy") { QueueAction(ACTION_SHY, steps, 0, direction, 0); return true; }
-                else if (action == "radio_calisthenics") { QueueAction(ACTION_RADIO_CALISTHENICS, 1, 0, 0, 0); return true; }
-                else if (action == "magic_circle") { QueueAction(ACTION_MAGIC_CIRCLE, 1, 0, 0, 0); return true; }
-                return false;
-            });
+                               // 基础移动动作
+                               if (action == "walk") {
+                                   QueueAction(ACTION_WALK, steps, speed, direction, arm_swing);
+                                   return true;
+                               } else if (action == "turn") {
+                                   QueueAction(ACTION_TURN, steps, speed, direction, arm_swing);
+                                   return true;
+                               } else if (action == "jump") {
+                                   QueueAction(ACTION_JUMP, steps, speed, 0, 0);
+                                   return true;
+                               } else if (action == "swing") {
+                                   QueueAction(ACTION_SWING, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "moonwalk") {
+                                   QueueAction(ACTION_MOONWALK, steps, speed, direction, amount);
+                                   return true;
+                               } else if (action == "bend") {
+                                   QueueAction(ACTION_BEND, steps, speed, direction, 0);
+                                   return true;
+                               } else if (action == "shake_leg") {
+                                   // amount 必须透传：LiftFoot 靠它决定抬脚幅度，
+                                   // 原来固定传 0，左右都只抬 5 度，看着像没动。
+                                   QueueAction(ACTION_SHAKE_LEG, steps, speed, direction, amount);
+                                   return true;
+                               } else if (action == "lift_left_foot") {
+                                   QueueAction(ACTION_LIFT_LEFT_FOOT, steps, speed, 1, amount);
+                                   return true;
+                               } else if (action == "lift_right_foot") {
+                                   QueueAction(ACTION_LIFT_RIGHT_FOOT, steps, speed, -1, amount);
+                                   return true;
+                               } else if (action == "updown") {
+                                   QueueAction(ACTION_UPDOWN, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "whirlwind_leg") {
+                                   QueueAction(ACTION_WHIRLWIND_LEG, steps, speed, 0, amount);
+                                   return true;
+                               }
+                               // 固定动作
+                               else if (action == "sit") {
+                                   QueueAction(ACTION_SIT, 1, 0, 0, 0);
+                                   return true;
+                               } else if (action == "showcase") {
+                                   QueueAction(ACTION_SHOWCASE, 1, 0, 0, 0);
+                                   return true;
+                               } else if (action == "home") {
+                                   QueueAction(ACTION_HOME, 1, 1000, 1, 0);
+                                   return true;
+                               }
+                               // 手部动作
+                               else if (action == "hands_up") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_HANDS_UP, 1, speed, direction, 0);
+                                   return true;
+                               } else if (action == "hands_down") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_HANDS_DOWN, 1, speed, direction, 0);
+                                   return true;
+                               } else if (action == "hand_wave") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   // 【镜像修复】原来写成 (1, 0, 0, direction)，
+                                   // direction 被塞进 amount 槽，ActionTask 读到的
+                                   // params.direction 永远是 0 —— 挥左手/挥右手完全一样。
+                                   QueueAction(ACTION_HAND_WAVE, 1, 0, direction, 0);
+                                   return true;
+                               } else if (action == "windmill") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_WINDMILL, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "takeoff") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_TAKEOFF, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "fitness") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_FITNESS, steps, speed, 0, amount);
+                                   return true;
+                               } else if (action == "greeting") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_GREETING, steps, 0, direction, 0);
+                                   return true;
+                               } else if (action == "shy") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_SHY, steps, 0, direction, 0);
+                                   return true;
+                               } else if (action == "radio_calisthenics") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_RADIO_CALISTHENICS, 1, 0, 0, 0);
+                                   return true;
+                               } else if (action == "magic_circle") {
+                                   if (!has_hands_) {
+                                       return "错误：此动作需要手部舵机支持";
+                                   }
+                                   QueueAction(ACTION_MAGIC_CIRCLE, 1, 0, 0, 0);
+                                   return true;
+                               } else {
+                                   return "错误：无效的动作名称。可用动作：walk, turn, jump, swing, moonwalk, bend, shake_leg, lift_left_foot, lift_right_foot, updown, whirlwind_leg, sit, showcase, home, hands_up, hands_down, hand_wave, windmill, takeoff, fitness, greeting, shy, radio_calisthenics, magic_circle";
+                               }
+                           });
 
-        std::vector<Property> servo_seq_props;
-        servo_seq_props.emplace_back("sequence", kPropertyTypeString, "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}");
-        
+
+        // 舵机序列工具（支持分段发送，每次发送一个序列，自动排队执行）
         mcp_server.AddTool(
             "self.otto.servo_sequences",
-            "AI自定义动作编程。支持分段发送。"
-            "【极其重要：单脚离地重心平衡】"
-            "lf(左脚)：0度=抬高，180度=踩地。rf(右脚)：0度=踩地，180度=抬高。"
-            "如果你想让【只抬起左脚】，发送：'lf':0, 'rf':90（底层会自动补偿重心）。"
-            "如果你想让【只抬起右脚】，发送：'lf':90, 'rf':180（底层会自动补偿）。"
-            "sequence: 单个序列对象，包含'a'动作数组。",
-            PropertyList(servo_seq_props),
+            "AI自定义动作编程（即兴动作）。支持分段发送序列：超过5个序列建议AI可以连续多次调用此工具，每次发送一个短序列，系统会自动排队按顺序执行。支持普通移动和振荡器两种模式。"
+            "机器人结构：双手可上下摆动，双腿可内收外展，双脚可上下翻转。"
+            "舵机说明："
+            "ll(左腿)：内收外展，0度=完全外展，90度=中立，180度=完全内收；"
+            "rl(右腿)：内收外展，0度=完全内收，90度=中立，180度=完全内展；"
+            "lf(左脚)：上下翻转，0度=完全向上，90度=水平，180度=完全向下；"
+            "rf(右脚)：上下翻转，0度=完全向下，90度=水平，180度=完全向上；"
+            "lh(左手)：上下摆动，0度=完全向下，90度=水平，180度=完全向上；"
+            "rh(右手)：上下摆动，0度=完全向上，90度=水平，180度=完全向下；"
+            "sequence: 单个序列对象，包含'a'动作数组，顶层可选参数："
+            "'d'(序列执行完成后延迟毫秒数，用于序列之间的停顿)。"
+            "每个动作对象包含："
+            "普通模式：'s'舵机位置对象(键名：ll/rl/lf/rf/lh/rh，值：0-180度)，'v'移动速度100-3000毫秒(默认1000)，'d'动作后延迟毫秒数(默认0)；"
+            "振荡模式：'osc'振荡器对象，包含'a'振幅对象(各舵机振幅10-90度，默认20度)，'o'中心角度对象(各舵机振荡中心绝对角度0-180度，默认90度)，'ph'相位差对象(各舵机相位差，度，0-360度，默认0度)，'p'周期100-3000毫秒(默认500)，'c'周期数0.1-20.0(默认5.0)；"
+            "使用方式：AI可以连续多次调用此工具，每次发送一个序列，系统会自动排队按顺序执行。"
+            "重要说明：左右腿脚震荡的时候，有一只脚必须在90度，否则会损坏机器人，如果发送多个序列（序列数>1），完成所有序列后需要复位时，AI应该最后单独调用self.otto.home工具进行复位，不要在序列中设置复位参数。"
+            "普通模式示例：发送3个序列，最后调用复位："
+            "第1次调用{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"ll\\\":100},\\\"v\\\":1000}],\\\"d\\\":500}\"}，"
+            "第2次调用{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"ll\\\":90},\\\"v\\\":800}],\\\"d\\\":500}\"}，"
+            "第3次调用{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"ll\\\":80},\\\"v\\\":800}]}\"}，"
+            "最后调用self.otto.home工具进行复位。"
+            "振荡器模式示例："
+            "示例1-双臂同步摆动：{\"sequence\":\"{\\\"a\\\":[{\\\"osc\\\":{\\\"a\\\":{\\\"lh\\\":30,\\\"rh\\\":30},\\\"o\\\":{\\\"lh\\\":90,\\\"rh\\\":-90},\\\"p\\\":500,\\\"c\\\":5.0}}],\\\"d\\\":0}\"}；"
+            "示例2-双腿交替振荡（波浪效果）：{\"sequence\":\"{\\\"a\\\":[{\\\"osc\\\":{\\\"a\\\":{\\\"ll\\\":20,\\\"rl\\\":20},\\\"o\\\":{\\\"ll\\\":90,\\\"rl\\\":-90},\\\"ph\\\":{\\\"rl\\\":180},\\\"p\\\":600,\\\"c\\\":3.0}}],\\\"d\\\":0}\"}；"
+            "示例3-单腿振荡配合固定脚（安全）：{\"sequence\":\"{\\\"a\\\":[{\\\"osc\\\":{\\\"a\\\":{\\\"ll\\\":45},\\\"o\\\":{\\\"ll\\\":90,\\\"lf\\\":90},\\\"p\\\":400,\\\"c\\\":4.0}}],\\\"d\\\":0}\"}；"
+            "示例4-复杂多舵机振荡（手和腿）：{\"sequence\":\"{\\\"a\\\":[{\\\"osc\\\":{\\\"a\\\":{\\\"lh\\\":25,\\\"rh\\\":25,\\\"ll\\\":15},\\\"o\\\":{\\\"lh\\\":90,\\\"rh\\\":90,\\\"ll\\\":90,\\\"lf\\\":90},\\\"ph\\\":{\\\"rh\\\":180},\\\"p\\\":800,\\\"c\\\":6.0}}],\\\"d\\\":500}\"}；"
+            "示例5-快速摇摆：{\"sequence\":\"{\\\"a\\\":[{\\\"osc\\\":{\\\"a\\\":{\\\"ll\\\":30,\\\"rl\\\":30},\\\"o\\\":{\\\"ll\\\":90,\\\"rl\\\":90},\\\"ph\\\":{\\\"rl\\\":180},\\\"p\\\":300,\\\"c\\\":10.0}}],\\\"d\\\":0}\"}。",
+            PropertyList({Property("sequence", kPropertyTypeString,
+                                   "{\"a\":[{\"s\":{\"ll\":90,\"rl\":90},\"v\":1000}]}")}),
             [this](const PropertyList& properties) -> ReturnValue {
-                QueueServoSequence(properties["sequence"].value<std::string>().c_str());
+                std::string sequence = properties["sequence"].value<std::string>();
+                // 检查是否是JSON对象（可能是字符串格式或已解析的对象）
+                // 如果sequence是JSON字符串，直接使用；如果是对象字符串，也需要使用
+                QueueServoSequence(sequence.c_str());
                 return true;
             });
 
-        mcp_server.AddTool("self.otto.stop", "立即停止所有动作并复位", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
-            if (action_task_handle_ != nullptr) { vTaskDelete(action_task_handle_); action_task_handle_ = nullptr; }
-            is_action_in_progress_ = false;
-            PowerManager::ResumeBatteryUpdate();
-            xQueueReset(action_queue_);
-            StartActionTaskIfNeeded();
-            QueueAction(ACTION_HOME, 1, 1000, 1, 0);
-            return true;
-        });
 
-        mcp_server.AddTool("self.otto.sleep", "舵机下电省电。", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
-            QueueAction(ACTION_HOME, 1, 1000, 1, 0);
-            Sleep();
-            return "舵机已下电";
-        });
+        mcp_server.AddTool("self.otto.stop", "立即停止所有动作并复位", PropertyList(),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               if (action_task_handle_ != nullptr) {
+                                   vTaskDelete(action_task_handle_);
+                                   action_task_handle_ = nullptr;
+                               }
+                               is_action_in_progress_ = false;
+                               PowerManager::ResumeBatteryUpdate();  // 停止动作时恢复电量更新
+                               xQueueReset(action_queue_);
 
-        mcp_server.AddTool("self.otto.wake", "舵机重新上电。", PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
-            Wakeup();
-            return "舵机已上电";
-        });
+                               // 任务已删，必须先重建再入队，否则动作永远不执行
+                               StartActionTaskIfNeeded();
+                               QueueAction(ACTION_HOME, 1, 1000, 1, 0);
+                               return true;
+                           });
 
-        std::vector<Property> trim_props;
-        trim_props.emplace_back("servo_type", kPropertyTypeString, "right_foot");
-        trim_props.emplace_back("trim_value", kPropertyTypeInteger, 10, -50, 50);
+        // 【优化3】舵机待机：先逐位归位到中位，再清空动作队列进入待机。
+        // 不再 detach/attach 切换 LEDC 通道，唤醒后 PWM 直接可用。
+        mcp_server.AddTool("self.otto.sleep",
+                           "舵机待机省电。先逐个归位到中立姿态，再清空动作队列，"
+                           "不关闭 LEDC 通道（避免唤醒后通道冲突导致舵机不动）。需调用 self.otto.wake 恢复。",
+                           PropertyList(),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               // 【修复】原来先 QueueAction(HOME) 再 Sleep()，
+                               // 而 Sleep() 内部 xQueueReset 会把刚入队的 Home 清掉，
+                               // 归位根本没执行。改为阻塞式逐位归位后再进待机。
+                               HomeBeforeSleep();
+                               Sleep();
+                               return "舵机已归位并进入待机";
+                           });
+
+        mcp_server.AddTool("self.otto.wake",
+                           "舵机恢复。从 sleep 待机返回，重新下发中立角度并归位（不重复 attach）。",
+                           PropertyList(),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               Wakeup();   // 先解除待机闸门，否则下面的动作会被 QueueAction 拦掉
+                               QueueAction(ACTION_HOME, 1, kHomeSettleSpeedMs, 1, 0);
+                               return "舵机已恢复并归位";
+                           });
 
         mcp_server.AddTool(
             "self.otto.set_trim",
-            "【当用户抱怨某条腿/脚没力气、动作不对称时，必须调用此工具进行校准！】"
-            "servo_type: left_leg/right_leg/left_foot/right_foot/left_hand/right_hand; "
-            "trim_value: 微调值(-50到50度)。如果右侧没力气或卡住，尝试给右侧设置 5 到 20 的正数微调值。",
-            PropertyList(trim_props),
+            "校准单个舵机位置。设置指定舵机的微调参数以调整机器人的初始站立姿态，设置将永久保存。"
+            "servo_type: 舵机类型(left_leg/right_leg/left_foot/right_foot/left_hand/right_hand); "
+            "trim_value: 微调值(-50到50度)",
+            PropertyList({Property("servo_type", kPropertyTypeString, "left_leg"),
+                          Property("trim_value", kPropertyTypeInteger, 0, -50, 50)}),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string servo_type = properties["servo_type"].value<std::string>();
                 int trim_value = properties["trim_value"].value<int>();
+
+                ESP_LOGI(TAG, "设置舵机微调: %s = %d度", servo_type.c_str(), trim_value);
+
+                // 获取当前所有微调值
                 Settings settings("otto_trims", true);
-                int ll = settings.GetInt("left_leg", 0), rl = settings.GetInt("right_leg", 0);
-                int lf = settings.GetInt("left_foot", 0), rf = settings.GetInt("right_foot", 0);
-                int lh = settings.GetInt("left_hand", 0), rh = settings.GetInt("right_hand", 0);
+                int left_leg = settings.GetInt("left_leg", 0);
+                int right_leg = settings.GetInt("right_leg", 0);
+                int left_foot = settings.GetInt("left_foot", 0);
+                int right_foot = settings.GetInt("right_foot", 0);
+                int left_hand = settings.GetInt("left_hand", 0);
+                int right_hand = settings.GetInt("right_hand", 0);
 
-                if (servo_type == "left_leg") ll = trim_value;
-                else if (servo_type == "right_leg") rl = trim_value;
-                else if (servo_type == "left_foot") lf = trim_value;
-                else if (servo_type == "right_foot") rf = trim_value;
-                else if (servo_type == "left_hand") lh = trim_value;
-                else if (servo_type == "right_hand") rh = trim_value;
-                else return "错误类型";
+                // 更新指定舵机的微调值
+                if (servo_type == "left_leg") {
+                    left_leg = trim_value;
+                    settings.SetInt("left_leg", left_leg);
+                } else if (servo_type == "right_leg") {
+                    right_leg = trim_value;
+                    settings.SetInt("right_leg", right_leg);
+                } else if (servo_type == "left_foot") {
+                    left_foot = trim_value;
+                    settings.SetInt("left_foot", left_foot);
+                } else if (servo_type == "right_foot") {
+                    right_foot = trim_value;
+                    settings.SetInt("right_foot", right_foot);
+                } else if (servo_type == "left_hand") {
+                    if (!has_hands_) {
+                        return "错误：机器人没有配置手部舵机";
+                    }
+                    left_hand = trim_value;
+                    settings.SetInt("left_hand", left_hand);
+                } else if (servo_type == "right_hand") {
+                    if (!has_hands_) {
+                        return "错误：机器人没有配置手部舵机";
+                    }
+                    right_hand = trim_value;
+                    settings.SetInt("right_hand", right_hand);
+                } else {
+                    return "错误：无效的舵机类型，请使用: left_leg, right_leg, left_foot, "
+                           "right_foot, left_hand, right_hand";
+                }
 
-                settings.SetInt("left_leg", ll); settings.SetInt("right_leg", rl);
-                settings.SetInt("left_foot", lf); settings.SetInt("right_foot", rf);
-                settings.SetInt("left_hand", lh); settings.SetInt("right_hand", rh);
+                otto_.SetTrims(left_leg, right_leg, left_foot, right_foot, left_hand, right_hand);
 
-                otto_.SetTrims(ll, rl, lf, rf, lh, rh);
                 QueueAction(ACTION_JUMP, 1, 500, 0, 0);
-                return "微调已保存";
+
+                return "舵机 " + servo_type + " 微调设置为 " + std::to_string(trim_value) +
+                       " 度，已永久保存";
             });
+
+        mcp_server.AddTool("self.otto.get_trims", "获取当前的舵机微调设置", PropertyList(),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               Settings settings("otto_trims", false);
+
+                               int left_leg = settings.GetInt("left_leg", 0);
+                               int right_leg = settings.GetInt("right_leg", 0);
+                               int left_foot = settings.GetInt("left_foot", 0);
+                               int right_foot = settings.GetInt("right_foot", 0);
+                               int left_hand = settings.GetInt("left_hand", 0);
+                               int right_hand = settings.GetInt("right_hand", 0);
+
+                               std::string result =
+                                   "{\"left_leg\":" + std::to_string(left_leg) +
+                                   ",\"right_leg\":" + std::to_string(right_leg) +
+                                   ",\"left_foot\":" + std::to_string(left_foot) +
+                                   ",\"right_foot\":" + std::to_string(right_foot) +
+                                   ",\"left_hand\":" + std::to_string(left_hand) +
+                                   ",\"right_hand\":" + std::to_string(right_hand) + "}";
+
+                               ESP_LOGI(TAG, "获取微调设置: %s", result.c_str());
+                               return result;
+                           });
+
+        mcp_server.AddTool("self.otto.get_status", "获取机器人状态，返回 moving 或 idle",
+                           PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+                               return is_action_in_progress_ ? "moving" : "idle";
+                           });
+
+        mcp_server.AddTool("self.battery.get_level", "获取机器人电池电量和充电状态", PropertyList(),
+                           [](const PropertyList& properties) -> ReturnValue {
+                               auto& board = Board::GetInstance();
+                               int level = 0;
+                               bool charging = false;
+                               bool discharging = false;
+                               board.GetBatteryLevel(level, charging, discharging);
+
+                               std::string status =
+                                   "{\"level\":" + std::to_string(level) +
+                                   ",\"charging\":" + (charging ? "true" : "false") + "}";
+                               return status;
+                           });
+                           
+        mcp_server.AddTool("self.otto.get_ip", "获取机器人WiFi IP地址", PropertyList(),
+                           [](const PropertyList& properties) -> ReturnValue {
+                               auto& wifi = WifiManager::GetInstance();
+                               std::string ip = wifi.GetIpAddress();
+                               if (ip.empty()) {
+                                   return "{\"ip\":\"\",\"connected\":false}";
+                               }
+                               std::string status = "{\"ip\":\"" + ip + "\",\"connected\":true}";
+                               return status;
+                           });                           
+
+        ESP_LOGI(TAG, "MCP工具注册完成");
     }
 
     ~OttoController() {
-        if (action_task_handle_ != nullptr) vTaskDelete(action_task_handle_);
+        if (action_task_handle_ != nullptr) {
+            vTaskDelete(action_task_handle_);
+            action_task_handle_ = nullptr;
+        }
         vQueueDelete(action_queue_);
     }
 };
 
+// 注意：不能加 static。static 会让符号仅在本文件可见，
+// otto_robot.cc 里的 extern 声明链接不到，报 undefined reference。
 OttoController* g_otto_controller = nullptr;
 
 void InitializeOttoController(const HardwareConfig& hw_config) {
     if (g_otto_controller == nullptr) {
         g_otto_controller = new OttoController(hw_config);
+        ESP_LOGI(TAG, "Otto控制器已初始化并注册MCP工具");
     }
 }
 
-extern "C" void OttoController_RequestHome(void) { if (g_otto_controller) g_otto_controller->RequestHome(); }
-extern "C" void OttoController_BootHomeSequence(void) { if (g_otto_controller) g_otto_controller->BootHomeSequence(); }
-extern "C" void OttoController_GentleWave(void) { if (g_otto_controller) g_otto_controller->GentleWave(); }
-extern "C" void OttoController_Sleep(void) { if (g_otto_controller) g_otto_controller->Sleep(); }
-extern "C" void OttoController_Wakeup(void) { if (g_otto_controller) g_otto_controller->Wakeup(); }
-extern "C" bool OttoController_IsBusy(void) { return g_otto_controller ? g_otto_controller->IsBusy() : false; }
-extern "C" void OttoController_ClearQueue(void) { if (g_otto_controller) g_otto_controller->ClearActionQueue(); }
-extern "C" bool OttoController_IsAsleep(void) { return g_otto_controller ? g_otto_controller->IsAsleep() : true; }
+// ======== 供 otto_robot.cc 软关机调用的归位入口 ========
+// 用 C 链接，符号名不受 C++ name mangling 影响，跨文件链接最稳。
+extern "C" void OttoController_RequestHome(void) {
+    if (g_otto_controller != nullptr) {
+        g_otto_controller->RequestHome();
+    } else {
+        ESP_LOGW(TAG, "OttoController 尚未初始化，无法归位");
+    }
+}
+
+// ================================================================
+// 【优化 1】开机：6 个舵机逐个 attach + 逐个拉到中位
+// 一次只动一个舵机，每个之间留 180ms，把上电浪涌电流从
+// "6 个同时启动"降到"1 个启动"，避免电源被拉垮导致板子重启卡死。
+// 全程在调用者自己的任务里跑（otto_robot.cc 的 BootHomeTask），
+// 不占用 ActionTask，也不会和动作队列抢 LEDC 通道。
+// ================================================================
+extern "C" void OttoController_BootHomeSequence(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "BootHomeSequence: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->BootHomeSequence();
+}
+
+// ================================================================
+// 【关机修复】下电前的逐舵机归位。
+// 板级必须在关屏 / Sleep() 之前调用，且此函数是【阻塞】的：
+// 返回时 6 个舵机已全部回到中立姿态，关屏才不会打断可见的归位过程。
+// ================================================================
+extern "C" void OttoController_HomeBeforeSleep(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "HomeBeforeSleep: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->HomeBeforeSleep();
+}
+
+// ================================================================
+// 【优化 2】温柔招手：幅度小、速度慢的单次挥手
+// 无手部舵机时自动退化为身体轻摇，调用方无需判断。
+// ================================================================
+extern "C" void OttoController_GentleWave(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "GentleWave: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->GentleWave();
+}
+
+// ================================================================
+// 【优化 3】软关机：归位 → 停在中位进入待机（不 detach，通道保持有效）
+// ================================================================
+extern "C" void OttoController_Sleep(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "Sleep: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->Sleep();
+}
+
+// ================================================================
+// 唤醒：解除待机闸门（不 attach，PWM 通道一直有效）
+// ================================================================
+extern "C" void OttoController_Wakeup(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "Wakeup: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->Wakeup();
+}
+
+// ================================================================
+// 【按需求】语音唤醒软关机后的开机式归位：
+// 起独立任务把 6 个舵机逐位错峰复位，与开机阶段完全一致。
+// WakeUpFromSoftShutdown() 在亮屏之后调用它，达到"重新开机"的效果。
+// ================================================================
+extern "C" void OttoController_WakeHomeSequence(void) {
+    if (g_otto_controller == nullptr) {
+        ESP_LOGE(TAG, "WakeHomeSequence: 控制器未初始化");
+        return;
+    }
+    g_otto_controller->WakeHomeSequence();
+}
+
+// ================================================================
+// 状态查询 / 队列清理（闹钟打断用）
+// ================================================================
+extern "C" bool OttoController_IsBusy(void) {
+    return (g_otto_controller != nullptr) ? g_otto_controller->IsBusy() : false;
+}
+
+extern "C" void OttoController_ClearQueue(void) {
+    if (g_otto_controller != nullptr) {
+        g_otto_controller->ClearActionQueue();
+    }
+}
+// ================================================================
+// 睡眠状态查询：otto_robot.cc 判断"是否需要亮屏 + 上电"用
+// ================================================================
+extern "C" bool OttoController_IsAsleep(void) {
+    return (g_otto_controller == nullptr) ? true : g_otto_controller->IsAsleep();
+}
