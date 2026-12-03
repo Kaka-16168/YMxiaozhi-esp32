@@ -101,8 +101,8 @@ private:
         ACTION_HOME = 17,
         ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
-        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（与抬右脚严格镜像）
-        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（与抬左脚严格镜像）
+        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（角度与抬右脚左右对调）
+        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（LL90 LF70 RL90 RF60，RF 来回 3 次）
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -160,120 +160,82 @@ private:
         out[RIGHT_HAND] = MirrorForRight(45);   // 135
     }
 
-    // 左右镜像的索引映射：腿↔腿、脚↔脚、手↔手
-    static int MirrorIndex(int i) {
-        switch (i) {
-            case LEFT_LEG:   return RIGHT_LEG;
-            case RIGHT_LEG:  return LEFT_LEG;
-            case LEFT_FOOT:  return RIGHT_FOOT;
-            case RIGHT_FOOT: return LEFT_FOOT;
-            case LEFT_HAND:  return RIGHT_HAND;
-            case RIGHT_HAND: return LEFT_HAND;
-            default:         return i;
-        }
-    }
-
-    // 把「以左抬脚为基准」的整套 6 路姿态，完整镜像成右抬脚。
-    // 不是只镜像抬脚那两只舵机 —— 支撑侧也必须一起翻过去，
-    // 否则右抬脚时身体倾斜方向还是朝左，动作就不像官网。
-    static void MirrorWholePose(const int in[SERVO_COUNT], int out[SERVO_COUNT]) {
-        for (int i = 0; i < SERVO_COUNT; i++) {
-            out[MirrorIndex(i)] = MirrorForRight(in[i]);
-        }
-    }
-
-    // 官网式抬脚：right=false 抬左脚，true 抬右脚。
+    // ============================================================
+    // 【按用户实测规格重写】官网式抬脚
+    // ------------------------------------------------------------
+    // 用户给出的正确姿态（抬右脚）：
+    //     LL=90, LF=70, RL=90, RF=60，RF 来回 3 次，其它不动。
     //
-    // 【本次修复】用户反馈"另一边的脚没有一起倾斜一点角度，抬脚并没有
-    // 离地真正的抬脚效果"。上一版虽然给支撑侧加了角度，但两个毛病让
-    // 效果看不出来：
-    //   ① 倾斜量只有 a/2，且抬脚侧髋完全不动（保持 90），重心几乎没移；
-    //   ② 四段 MoveServos 连着跑、中间零停顿，离地姿态一闪而过，肉眼
-    //      根本来不及看到"脚离地"。
-    // 官网效果 = 明显侧倾 → 抬脚离地并【停住】→ 落脚 → 回正。
+    // 关键理解（上一版就是想多了才做不出效果）：
+    //   · 两条腿 LL / RL 全程保持 90，完全不参与。上一版又调髋又算
+    //     重心侧倾，把"抬脚"做成了"歪身子"，所以看着不像抬脚。
+    //   · LF=70 是支撑侧（左脚）只倾斜一点点，让右脚离地；
+    //     RF=60 是抬起侧脚踝的目标角。
+    //   · 只有抬起侧脚踝在 60 <-> 90 之间来回，其余 5 路全程锁死，
+    //     这才是"抬脚"而不是"全身一起动"。
     //
-    // 左侧基准姿态只定义一次，右侧用 MirrorWholePose() 把整套 6 路角度
-    // 完整镜像（不是只翻抬脚那两只），保证左右幅度、倾斜方向、手部配平
-    // 完全对称 —— 不会出现"抬左脚像抬脚、抬右脚像歪一下"。
-    //
-    // 若你的机械装配下身体倾斜方向反了（往抬脚侧倒而不是压向支撑侧），
-    // 把 kTiltSign 改成 -1 即可，不用动其余角度计算。
-    static constexpr int kTiltSign    = 1;
-    static constexpr int kLiftHoldMs  = 180;   // 离地保持时间，肉眼可见
-    static constexpr int kLeanRatioNum = 2;   // 支撑髋倾斜 = a * 2/3
-    static constexpr int kLeanRatioDen = 3;
+    // 默认 amount=30 时精确复现用户给的 60 / 70：
+    //     raise = 90 - a          -> 90-30 = 60
+    //     lean  = 90 - a*2/3      -> 90-20 = 70
+    // 抬左脚按同一规律把 LF / RF 对调（LF=60 抬起、RF=70 支撑），
+    // 左右幅度完全一致，不会再出现"抬左脚和抬右脚效果不一样"。
+    // ============================================================
+    static constexpr int kLiftFlatAngle = 90;    // 脚放平 / 中立
+    static constexpr int kLiftHoldMs    = 120;   // 每个端点停一下，肉眼看得清
 
     void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
         int a = ClampGaitAmount(amount);
-        if (a < 5) a = 5;
-        if (a > 45) a = 45;              // 抬脚幅度上限，保证站得稳
+        if (a < 5)  a = 5;
+        if (a > 50) a = 50;              // 抬脚幅度上限，保证站得稳
+
         int t = ClampGaitSpeed(speed_ms);
-        if (t < 900) t = 900;            // 抬脚比行走更慢，避免机身晃
+        int t_half = t / 2;              // 抬起 / 放平 每个半程的走位时间
+        if (t_half < 150) t_half = 150;
+
         int rep = ClampStepCount(repeats);
-        if (rep > 3) rep = 3;            // 最多 3 次，防止累积漂移
+        if (rep > 5) rep = 5;
 
-        int home[SERVO_COUNT];
-        FillHomeAngles(home);
+        const int raise = kLiftFlatAngle - a;              // a=30 -> 60
+        const int lean  = kLiftFlatAngle - (a * 2 / 3);   // a=30 -> 70
 
-        // —— 以「抬左脚」为基准的左侧姿态 ——
-        // 抬脚侧：脚踝上勾 a 度、髋外展 a/3 度，把整条腿带起来
-        const int lf_up  = 90 - a;        // 左脚 0=向上，减小即脚尖上抬
-        const int ll_out = 90 - a / 3;    // 左腿 0=外展，减小即外展带髋
-        // 支撑侧：髋 + 脚踝同向偏转，身体压向右侧，抬脚侧自然离地
-        const int tilt     = kTiltSign * (a * kLeanRatioNum / kLeanRatioDen);
-        const int tilt_ank = kTiltSign * (a / 3);
-        const int hand_bal = a / 6;       // 双手同向轻摆配平
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);            // LL/RL/LH/RH 全部取中立 =【其它不动】
 
-        int lean_left[SERVO_COUNT];
-        int lift_left[SERVO_COUNT];
-        for (int i = 0; i < SERVO_COUNT; i++) {
-            lean_left[i] = home[i];
-            lift_left[i] = home[i];
-        }
-        // ① 重心侧倾：支撑侧（右髋 / 右脚踝）明显偏转；抬脚侧髋也略外展
-        //    一点配合离地，不再保持 90 度不动 —— 这是"另一边一起倾斜"的关键。
-        lean_left[RIGHT_LEG]  = 90 + tilt;
-        lean_left[RIGHT_FOOT] = 90 + tilt_ank;
-        lean_left[LEFT_LEG]   = 90 - a / 6;
-        // 双手整体同向轻摆配平。刻意【打破】home 的 45/135 镜像对：
-        // 镜像对在 MirrorWholePose() 下是不动点，若沿用镜像对，左右抬脚时
-        // 手部会完全一样；打破后整体镜像才会让双手随抬脚侧反向摆动。
-        lean_left[LEFT_HAND]  = 45 + hand_bal;
-        lean_left[RIGHT_HAND] = 135 + hand_bal;
-        // ② 抬脚离地：在 ① 基础上，抬脚侧脚踝上勾 + 髋外展
-        for (int i = 0; i < SERVO_COUNT; i++) lift_left[i] = lean_left[i];
-        lift_left[LEFT_FOOT] = lf_up;
-        lift_left[LEFT_LEG]  = ll_out;
-
-        int lean[SERVO_COUNT], lifted[SERVO_COUNT];
-        if (right) {
-            MirrorWholePose(lean_left, lean);
-            MirrorWholePose(lift_left, lifted);
-        } else {
-            for (int i = 0; i < SERVO_COUNT; i++) {
-                lean[i]   = lean_left[i];
-                lifted[i] = lift_left[i];
-            }
-        }
+        const int lift_idx = right ? RIGHT_FOOT : LEFT_FOOT;   // 抬起侧脚踝
+        const int lean_idx = right ? LEFT_FOOT  : RIGHT_FOOT;  // 支撑侧脚踝
+        pose[lean_idx] = lean;          // 支撑侧只倾斜一点点，让抬起侧离地
+        pose[lift_idx] = raise;         // 抬起侧到达目标角
 
         ESP_LOGI(TAG,
-                 "抬%s脚: 幅度=%d 侧倾=%d 周期=%dms 次数=%d | "
-                 "倾斜[ll=%d rl=%d lf=%d rf=%d] 离地[ll=%d rl=%d lf=%d rf=%d]",
-                 right ? "右" : "左", a, tilt, t, rep,
-                 lean[LEFT_LEG], lean[RIGHT_LEG], lean[LEFT_FOOT], lean[RIGHT_FOOT],
-                 lifted[LEFT_LEG], lifted[RIGHT_LEG],
-                 lifted[LEFT_FOOT], lifted[RIGHT_FOOT]);
+                 "抬%s脚: LL=%d LF=%d RL=%d RF=%d | %s 在 %d<->%d 来回 %d 次，其余不动"
+                 "（幅度=%d 半程=%dms）",
+                 right ? "右" : "左",
+                 pose[LEFT_LEG], pose[LEFT_FOOT], pose[RIGHT_LEG], pose[RIGHT_FOOT],
+                 right ? "RF" : "LF", raise, kLiftFlatAngle, rep, a, t_half);
 
-        const int t_lean = t / 2;
-        otto_.SetRestState(false);   // 让随后的 Home() 不会误判为"已在归位态"
+        otto_.SetRestState(false);       // 让随后的 Home() 不会误判"已在归位态"
+
+        // ① 先一次性摆到用户给的那组姿态
+        otto_.MoveServos(t, pose);
+        vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
+
+        // ② 只让抬起侧脚踝来回 rep 次：放平 -> 抬起 算一次。
+        //    每次只改 pose[lift_idx]，其余 5 路数值原封不动。
         for (int k = 0; k < rep; k++) {
-            otto_.MoveServos(t_lean, lean);              // ① 重心压向支撑侧
-            otto_.MoveServos(t, lifted);                 // ② 抬脚离地
-            vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));      // ★ 停住，脚离地才看得见
-            otto_.MoveServos(t_lean, lean);              // ③ 脚先落地
-            otto_.MoveServos(t_lean, home);              // ④ 重心回正
+            pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
+            otto_.MoveServos(t_half, pose);
+            vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
+
+            pose[lift_idx] = raise;                      // 再抬起（离地）
+            otto_.MoveServos(t_half, pose);
+            vTaskDelay(pdMS_TO_TICKS(kLiftHoldMs));
         }
-        otto_.SetRestState(true);
+        // 【关键】结尾不再置 resting=true。
+        // Otto 库的 Home() 开头通常有 `if (is_otto_resting_) return;`，
+        // 上一版在这里 SetRestState(true) 会让 ActionTask 随后的自动
+        // Home() 被直接跳过，机器人就停在 RF=60 的歪姿态上不归位 ——
+        // 看起来也像"抬脚动作没做完"。保持 false，让框架正常回中立。
+        // 开头那句 SetRestState(false) 已保证每次抬脚都不会被跳过。
     }
 
     static void ActionTask(void* arg) {
@@ -544,9 +506,10 @@ private:
                             controller->otto_.Bend(params.steps, ClampGaitSpeed(params.speed), params.direction);
                             break;
                         case ACTION_SHAKE_LEG:
-                            // 【镜像修复】不再用库内 ShakeLeg()：它的左右分支不对称，
+                            // 不再用库内 ShakeLeg()：它的左右分支不对称，
                             // 且 speed 未兜底，period 过小会瞬间跑完看着像"没动"。
-                            // 改由板级 LiftFoot() 按 direction 选左右并做严格镜像。
+                            // 改由板级 LiftFoot() 按 direction 选左右，
+                            // 用与 lift_left/right_foot 完全相同的固定角度姿态。
                             controller->LiftFoot(params.direction < 0,
                                                  params.amount > 0 ? params.amount : 30,
                                                  ClampGaitSpeed(params.speed),
@@ -1022,8 +985,8 @@ public:
                            "steps: 动作步数，1-100；speed: 动作速度，100-3000，数值越小越快；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
                            "基础动作：walk(行走，需steps/speed/direction/arm_swing)、turn(转身，需steps/speed/direction/arm_swing)、jump(跳跃，需steps/speed)、"
                            "swing(摇摆，需steps/speed/amount)、moonwalk(太空步，需steps/speed/direction/amount)、bend(弯曲，需steps/speed/direction)、"
-                           "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；左右严格镜像)、"
-                           "lift_left_foot(抬左脚，需steps/speed/amount)、lift_right_foot(抬右脚，与抬左脚完全镜像，需steps/speed/amount)、"
+                           "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；与抬脚同姿态)、"
+                           "lift_left_foot(抬左脚，需steps/speed/amount)、lift_right_foot(抬右脚，与抬左脚角度左右对调，需steps/speed/amount)、"
                            "updown(上下运动，需steps/speed/amount)、whirlwind_leg(旋风腿，需steps/speed/amount)；"
                            "固定动作：sit(坐下)、showcase(展示动作)、home(复位)；"
                            "手部动作(需手部舵机)：hands_up(举手，需speed/direction)、hands_down(放手，需speed/direction)、hand_wave(挥手，需direction)、"
