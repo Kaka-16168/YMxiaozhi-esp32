@@ -233,11 +233,14 @@ private:
         return found;
     }
 
-    // 【关键】摄像头探测阶段的 XCLK 必须走 LEDC_TIMER_1 / LEDC_CHANNEL_1。
-    // config.h 里的 LEDC_TIMER / LEDC_CHANNEL 是 LEDC_TIMER_0 / CHANNEL_0，
-    // 而舵机控制器用的正是定时器 0。若探测也用定时器 0，收尾的 ledc_stop
-    // 会把舵机 PWM 一起停掉 —— 现象就是 6 个舵机引脚全部报
-    // "ledc: GPIO x is not usable"，动作入队了却没有输出。
+    // 【关键】摄像头 XCLK 必须独占一条 LEDC 定时器/通道，与舵机彻底隔离。
+    // 舵机运行时靠定时器产生 50Hz PWM；而摄像头 XCLK 是 16MHz。
+    // 若共用同一定时器，ledc_timer_config() 会把定时器频率从 50Hz 改写成
+    // 16MHz，6 路舵机 PWM 瞬间全部崩掉，机器人直接瘫痪，必须重新初始化
+    // 才能恢复。原来的 LEDC_TIMER_1 正是风险点（不同库版本里舵机可能用
+    // TIMER_0 或 TIMER_1），所以这里统一挪到空闲的 TIMER_2 / CHANNEL_2：
+    // 无论舵机实际占用 0 还是 1，都不会被碰到。
+    // 收尾的 ledc_stop / ledc_timer_rst 也只作用于这条通道，绝不碰舵机。
     static const ledc_timer_t   kCameraLedcTimer   = LEDC_TIMER_2;
     static const ledc_channel_t kCameraLedcChannel = LEDC_CHANNEL_2;
 
@@ -288,7 +291,7 @@ private:
 
         ret = i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_);
         if (ret != ESP_OK) {
-            // 只停自己那条通道，再复位定时器 1，绝不触碰定时器 0（舵机）
+            // 只停自己那条通道（CHANNEL_2），再复位 TIMER_2，绝不碰舵机定时器
             ledc_stop(LEDC_LOW_SPEED_MODE, kCameraLedcChannel, 0 /*idle_level*/);
             ledc_timer_rst(LEDC_LOW_SPEED_MODE, kCameraLedcTimer);
             return false;
@@ -376,7 +379,7 @@ private:
         if (!camera_found) {
             i2c_del_master_bus(i2c_bus_);
             i2c_bus_ = nullptr;
-            // 只停自己那条通道，再复位定时器 1，绝不触碰定时器 0（舵机）
+            // 只停自己那条通道（CHANNEL_2），再复位 TIMER_2，绝不碰舵机定时器
             ledc_stop(LEDC_LOW_SPEED_MODE, kCameraLedcChannel, 0 /*idle_level*/);
             ledc_timer_rst(LEDC_LOW_SPEED_MODE, kCameraLedcTimer);
             camera_type_ = OTTO_CAMERA_NONE;
@@ -433,6 +436,8 @@ private:
         io_config.cs_gpio_num = hw_config_.display_cs_pin;
         io_config.dc_gpio_num = hw_config_.display_dc_pin;
         io_config.spi_mode = DISPLAY_SPI_MODE;
+        // 【按需求】屏幕 SPI 时钟 20MHz -> 40MHz，刷屏更快、UI 更跟手。
+        // ST7789 在 40MHz 下通常可稳定工作；若出现花屏/闪屏，改回 20MHz 即可。
         io_config.pclk_hz = 40 * 1000 * 1000;
         io_config.trans_queue_depth = 10;
         io_config.lcd_cmd_bits = 8;
@@ -1089,18 +1094,19 @@ private:
         // 释放检测阶段占用的 I2C 资源，避免与 esp_camera 初始化冲突。
         i2c_del_master_bus(i2c_bus_);
         i2c_bus_ = nullptr;
-        // 停止【探测阶段】的 XCLK（定时器 1 的通道），交由 esp_camera 接管。
-        // 【严禁】在这里 ledc_stop 定时器 0 —— 那是舵机的 PWM 定时器，
-        // 停掉它 6 个舵机引脚会全部变成 "not usable"，动作就没输出了。
+        // 停止【探测阶段】的 XCLK（TIMER_2 / CHANNEL_2），交由 esp_camera 接管。
+        // 【严禁】在这里 ledc_stop 舵机那条定时器 —— 停掉它 6 个舵机引脚
+        // 会全部变成 "not usable"，动作就没输出了。
         ledc_stop(LEDC_LOW_SPEED_MODE, kCameraLedcChannel, 0 /*idle_level*/);
         ledc_timer_rst(LEDC_LOW_SPEED_MODE, kCameraLedcTimer);
 
         camera_config_t config = {};
-        // esp_camera 自己接管 XCLK，用定时器 0 之外的编号更安全；
-        // 这里沿用 IDF 相机示例的常规写法（TIMER_0/CHANNEL_0），
-        // 因为此时探测用的定时器 1 已释放，两者不会互相干扰。
-        config.ledc_channel = LEDC_CHANNEL_0;
-        config.ledc_timer = LEDC_TIMER_0;
+        // 【修复】esp_camera 接管 XCLK 后同样不能用 TIMER_0 / CHANNEL_0：
+        // 原写法是 IDF 相机示例的默认值，但本工程里定时器 0 可能正是舵机
+        // 的 50Hz PWM 源，16MHz XCLK 一配就会把舵机频率带跑。
+        // 统一沿用探测阶段的 TIMER_2 / CHANNEL_2，全程与舵机隔离。
+        config.ledc_channel = LEDC_CHANNEL_2;
+        config.ledc_timer = LEDC_TIMER_2;
         config.pin_d0 = CAMERA_D0;
         config.pin_d1 = CAMERA_D1;
         config.pin_d2 = CAMERA_D2;
