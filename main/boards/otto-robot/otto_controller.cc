@@ -184,7 +184,7 @@ private:
     //
     // 【25° 是怎么算的】Otto 支撑脚脚板贴地 = 地面参考，小腿与脚板刚性
     // 连接，故机身相对竖直的倾角 ≈ 支撑脚脚踝偏角（近似 1:1），直接取
-    // kBodyLeanDeg=25 → 舵机 90-25=65（镜像 115）。
+    // kBodyLeanBaseDeg=25 → 舵机 90-25=65（镜像 115），再按左右偏置微调。
     // 重心水平偏移 ∝ tan(倾角)：tan25°/tan45° = 0.466/1.000 ≈ 0.47，
     // 即比原来的 45° 减少一半多，重心投影回落到支撑脚板内，不再前倾栽倒。
     //
@@ -199,22 +199,37 @@ private:
     //   ③ 慢速回站立：先落脚承重 700ms → 再缓慢回正 900ms
     //   ④ 框架 Home() 兜底（不置 resting=true，否则 Home 被跳过）
     //
+    // 【左右不对称补偿】用户实测：同样 25° 指令，抬左脚身子太斜、抬右脚
+    // 不够斜站不稳。这是典型的装配误差（舵盘齿位偏差 / 3D 件公差 / 螺丝虚位
+    // / 左右舵机行程差异）叠加重心偏置，导致"写 90°"时两侧机械中位并不一致。
+    //
+    // 补偿分两层，互不干扰：
+    //   · 全局层：用 self.otto.set_trim 微调 left_foot / right_foot 的 NVS 值，
+    //     让【站立时两块脚板都水平贴地】。Otto 库在 MoveServos 里会自动把
+    //     trim 叠加到每个角度，所以本文件所有写 90 的地方都自动受益，
+    //     且 walk / swing / jump 等所有动作一起变正。
+    //   · 动作层：本动作用的两个偏置常量，只改抬脚时的侧倾指令角，
+    //     不污染其它动作。装配误差若普遍只有 2~3°，用 trim 就能抹平；
+    //     剩下这 15° 的左右差异属于本动作特有的重心问题，留在这里修。
+    //
     // 默认 amount=30 / steps=3：
-    //   抬右脚: ① LL=90 LF=65 RL=90 RF=45  → ② 只晃 RF 45<->90
-    //   抬左脚: ① LL=90 LF=135 RL=90 RF=115 → ② 只晃 LF 135<->90（严格镜像）
-    // 调参：kBodyLeanDeg 管侧身角，kAssistFootDeg 管辅助/离地角，
-    //       kReturn*Ms 管回站立快慢，kShakeBurstPauseMs 管调皮停顿。
+    //   抬右脚(35°): ① LL=90 LF=55 RL=90 RF=45  → ② 只晃 RF 45<->90
+    //   抬左脚(20°): ① LL=90 LF=135 RL=90 RF=110 → ② 只晃 LF 135<->90
+    // 调参：kLeanBias* 管左右差异，kBodyLeanBaseDeg 管整体侧倾量，
+    //       kAssistFootDeg 管辅助/离地角，kReturn*Ms 管回站立快慢。
     // ============================================================
     static constexpr int kLiftFlatAngle       = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
-    static constexpr int kBodyLeanDeg         = 30;   // 机身侧倾角 ≈ 25°（原 45° 易倒）
+    static constexpr int kBodyLeanBaseDeg     = 25;   // 基准侧倾角
+    static constexpr int kLeanBiasRaiseLeft   = -5;   // 抬左脚：太斜 → 25-5 = 20°
+    static constexpr int kLeanBiasRaiseRight  = +10;  // 抬右脚：不够斜 → 25+10 = 35°
     static constexpr int kAssistFootDeg       = 45;   // 抬起脚辅助/离地角（原 15° 推不动）
     static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
     static constexpr int kReturnFootMs        = 600;  // ③a 落脚承重，慢慢放
     static constexpr int kReturnBodyMs        = 1100;  // ③b 机身回正，更慢
     static constexpr int kReturnSettleMs      = 80;   // 两步之间稳一下
     static constexpr int kShakeHalfMs         = 160;  // 快晃半程
-    static constexpr int kShakeEndpointMs     = 22;   // 端点只停一下
+    static constexpr int kShakeEndpointMs     = 25;   // 端点只停一下
     static constexpr int kShakeBursts         = 2;    // 两组
     static constexpr int kShakeBurstPauseMs   = 500;  // 组间停 0.5 秒
     // 全局限速降到 150 后，45° 的快速晃动会被插值拉长；晃动段临时放开到
@@ -236,12 +251,14 @@ private:
         if (a > lift_deg) lift_deg = a;
         if (lift_deg > kAssistFootMaxDeg) lift_deg = kAssistFootMaxDeg;
 
-        // 抬右脚角度；抬左脚一律 180-a 严格镜像。
+        // 【按抬哪只脚选倾角】right=true 抬右脚(支撑 LF)、false 抬左脚(支撑 RF)。
         // 两脚数值同在 90 一侧 = 物理同向翻转，Otto 机身侧倾的机制。
+        const int lean_deg = kBodyLeanBaseDeg +
+                             (right ? kLeanBiasRaiseRight : kLeanBiasRaiseLeft);
         const int raise_right   = kLiftFlatAngle - lift_deg;        // 45 -> 45
-        const int support_right = kLiftFlatAngle - kBodyLeanDeg;     // 25 -> 65
+        const int support_right = kLiftFlatAngle - lean_deg;        // 35->55 / 20->70
         const int raise   = right ? raise_right   : MirrorForRight(raise_right);    // 135
-        const int support = right ? support_right : MirrorForRight(support_right);  // 115
+        const int support = right ? support_right : MirrorForRight(support_right);  // 110
 
         int pose[SERVO_COUNT];
         FillHomeAngles(pose);            // LL=RL=LF=RF=90，双手中立 → 髋全程不动
@@ -257,9 +274,10 @@ private:
         otto_.MoveServos(t, pose);
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
         ESP_LOGI(TAG,
-                 "抬%s脚 ①双脚同步: LL=%d LF=%d RL=%d RF=%d（机身约%d°、辅助%d°，髋保持90）",
+                 "抬%s脚 ①双脚同步: LL=%d LF=%d RL=%d RF=%d（侧倾%d°=基准%d°%+.0f°、辅助%d°，髋保持90）",
                  right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
-                 pose[RIGHT_LEG], pose[RIGHT_FOOT], kBodyLeanDeg, lift_deg);
+                 pose[RIGHT_LEG], pose[RIGHT_FOOT], lean_deg, kBodyLeanBaseDeg,
+                 (float)(right ? kLeanBiasRaiseRight : kLeanBiasRaiseLeft), lift_deg);
 
         // ②【调皮互动】快晃 rep 下 → 停 0.5s → 再快晃 rep 下
         //    只改 pose[lift_idx]，其余 5 路（含两条髋、支撑脚）全程锁死；
