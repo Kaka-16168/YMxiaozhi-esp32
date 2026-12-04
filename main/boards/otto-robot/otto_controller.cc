@@ -42,7 +42,7 @@
 // 想要 100% 官网手感：把 150 改成 SERVO_LIMIT_DEFAULT（即 240）。
 // 若出现 Brownout detector was triggered，往下调到 120~130。
 // ============================================================
-static const int kServoLimitDegPerSec = 150;
+static const int kServoLimitDegPerSec = 120;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 180;
+static const int kBootStaggerMs = 120;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
@@ -207,14 +207,14 @@ private:
     // ============================================================
     static constexpr int kLiftFlatAngle       = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
-    static constexpr int kBodyLeanDeg         = 25;   // 机身侧倾角 ≈ 25°（原 45° 易倒）
+    static constexpr int kBodyLeanDeg         = 30;   // 机身侧倾角 ≈ 25°（原 45° 易倒）
     static constexpr int kAssistFootDeg       = 45;   // 抬起脚辅助/离地角（原 15° 推不动）
     static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
-    static constexpr int kReturnFootMs        = 700;  // ③a 落脚承重，慢慢放
-    static constexpr int kReturnBodyMs        = 900;  // ③b 机身回正，更慢
+    static constexpr int kReturnFootMs        = 600;  // ③a 落脚承重，慢慢放
+    static constexpr int kReturnBodyMs        = 1100;  // ③b 机身回正，更慢
     static constexpr int kReturnSettleMs      = 80;   // 两步之间稳一下
     static constexpr int kShakeHalfMs         = 160;  // 快晃半程
-    static constexpr int kShakeEndpointMs     = 25;   // 端点只停一下
+    static constexpr int kShakeEndpointMs     = 22;   // 端点只停一下
     static constexpr int kShakeBursts         = 2;    // 两组
     static constexpr int kShakeBurstPauseMs   = 500;  // 组间停 0.5 秒
     // 全局限速降到 150 后，45° 的快速晃动会被插值拉长；晃动段临时放开到
