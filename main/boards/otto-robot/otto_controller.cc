@@ -42,7 +42,7 @@
 // 想要 100% 官网手感：把 180 改成 SERVO_LIMIT_DEFAULT（即 240）。
 // 若改回后出现 Brownout detector was triggered，往下调到 120~150。
 // ============================================================
-static const int kServoLimitDegPerSec = 180;
+static const int kServoLimitDegPerSec = 150;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 180;
+static const int kBootStaggerMs = 150;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
@@ -119,8 +119,8 @@ private:
         ACTION_HOME = 17,
         ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
-        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（辅助髋 LL=65、支撑 RF=135、只晃 LF 两组快晃）
-        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（辅助髋 RL=115、支撑 LF=45、只晃 RF 两组快晃）
+        ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（LL/RL=90，借力 LF=105、支撑 RF=135、只晃 LF）
+        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（LL/RL=90，借力 RF=75、支撑 LF=45、只晃 RF）
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -173,36 +173,39 @@ private:
     }
 
     // ============================================================
-    // 【按用户实拍图 + 新要求定稿】官网式抬脚（调皮互动版）
+    // 【侧身回归修正】官网式抬脚（调皮互动版）
     // ------------------------------------------------------------
-    // 用户确认「抬脚动作对了」，但机身侧倾没出来。原因：
-    //   只翻支撑脚脚踝（LF/RF），脚板斜了却缺少把白色躯干"推"过去的力矩，
-    //   机身仍被另一侧腿撑着，达不到图上标的 25° 侧身。
-    // 本版按用户要求「在侧身的同时，把抬脚的那边先给一个角度做辅助力度」：
-    //   只给【抬起侧髋】一个 25° 辅助角（图上 25°），另一条髋保持 90。
-    //   —— 注意只改一只髋，不重蹈上一版"两只髋同角度 → 劈叉扭身"的覆辙。
-    //   辅助角在侧倾/晃脚全程锁死，属于姿态，不参与晃动。
+    // 上一版日志：抬左脚 ①a LL=65 / 抬右脚 ①a RL=115 —— 又去改髋了。
+    // 用户反馈「侧身又不对」。两个问题叠在一起：
+    //   ① 髋一偏，腿就被横向带开，机身变成扭/劈叉而不是整体侧倾。
+    //      用户已两次确认改髋不对：LL/RL 必须全程 90（「其它不要动」）。
+    //   ② 更根本：①b 时抬起脚还停在 90 水平贴地，成了【第二个支点】，
+    //      把白色躯干硬架成水平。直到 ② 抬起脚才离地，可"侧身阶段"已经
+    //      过去了 —— 这就是「侧身的时候身子没斜」的真正原因。
     //
-    // 图1 → 图2 → 图3 分四步：
-    //   ①a 抬起侧髋先给辅助角（帮机身启动侧倾）
-    //   ①b 支撑脚翻 kSupportTiltDeg，机身明显斜过去
-    //   ②  抬起脚翻到 raise = 90-a（a=30 → 60，偏离 30° 与图一致），离地
-    //   ③  【调皮节奏】快晃 3 下 → 停 0.5 秒 → 再快晃 3 下
-    //      晃动半程固定 kShakeHalfMs（不再吃 speed/2 的 400ms），端点只停 25ms
+    // 本版按用户原话「在侧身的同时，把抬脚的那边先给一个角度做辅助力度」：
+    //   辅助角给【抬起脚的脚踝】，不给髋。脚板是唯一支点，先给它一个借力角
+    //   卸掉这条腿的支撑，再让两只脚【同时】翻到侧倾姿态 —— 抬起脚离地，
+    //   机身才能绕支撑脚边缘真正转过去（对应实拍图的 25° 侧身）。
+    //
+    // 图1 → 图2 → 图3 三步：
+    //   ①a 抬起脚脚踝先给 kAssistFootDeg 借力角（抬脚那边先给角度）
+    //   ①b 支撑脚翻 45° + 抬起脚翻到 60° 离地，同一条 MoveServos 同步到位
+    //      → 两脚物理同向倾斜、抬起脚离地、机身明显侧倾
+    //   ②  停顿展示侧身姿态（含在 ①b 的 kPoseHoldMs 里）
+    //   ③  【调皮节奏】快晃 rep 下 → 停 0.5 秒 → 再快晃 rep 下
     //   ④  框架 Home() 回图1（不置 resting=true，否则 Home 被跳过）
     //
-    // 默认 amount=30 / steps=3：
-    //   抬右脚: ①b LL=90 LF=45 RL=115 RF=90 → ② LL=90 LF=45 RL=115 RF=60
-    //           ③ 只晃 RF 60<->90，每组3下×2组
-    //   抬左脚: ①b LL=65 LF=90 RL=90 RF=135 → ② LL=65 LF=120 RL=90 RF=135
-    //           ③ 只晃 LF 120<->90（180-a 严格镜像）
-    // 调参：kAssistHipDeg 管辅助力度/侧身角，kSupportTiltDeg 管脚板斜度，
-    //       方向反了把对应 Sign 改成 -1；kShakeBurstPauseMs 管调皮停顿。
+    // 默认 amount=30 / steps=3（LL/RL 全程 90）：
+    //   抬右脚: ①a RF=75 → ①b LL=90 LF=45 RL=90 RF=60 → ③ 只晃 RF 60<->90
+    //   抬左脚: ①a LF=105 → ①b LL=90 LF=120 RL=90 RF=135 → ③ 只晃 LF 120<->90
+    //   （抬左脚一律 180-a 严格镜像）
+    // 调参：kAssistFootDeg 管借力角，kSupportTiltDeg 管侧倾量(35~55)，
+    //       方向反了 kSupportTiltSign 改 -1；kShakeBurstPauseMs 管调皮停顿。
     // ============================================================
     static constexpr int kLiftFlatAngle      = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs         = 180;  // 建立姿态的停顿，看得清
-    static constexpr int kAssistHipDeg       = 25;   // 抬起侧髋辅助角 ≈ 图上 25°
-    static constexpr int kAssistHipSign      = 1;    // 辅助方向反了改成 -1
+    static constexpr int kAssistFootDeg      = 15;   // 抬起脚先给的借力角（辅助侧身）
     static constexpr int kSupportTiltDeg     = 45;   // 支撑脚倾斜：越大身子越斜(35~55)
     static constexpr int kSupportTiltSign    = 1;    // 侧倾方向反了改成 -1
     static constexpr int kShakeHalfMs        = 150;  // 快晃半程：固定短值，不受 speed 拖慢
@@ -216,56 +219,48 @@ private:
         if (a > 50) a = 50;              // 抬起幅度上限，保证站得稳
 
         int t = ClampGaitSpeed(speed_ms);
-        int t_half = t / 2;              // 仅用于 ② 离地那一步的走位
-        if (t_half < 150) t_half = 150;
 
         int rep = ClampStepCount(repeats);   // 默认 steps=3 → 每组晃 3 下
         if (rep > 5) rep = 5;
 
-        // 用户定稿的抬右脚角度；抬左脚一律 180-a 严格镜像
+        // 用户定稿的抬右脚角度；抬左脚一律 180-a 严格镜像。
+        // lf/rf 数值都往 90 以下偏 = 物理同向翻转（这是 Otto 侧倾的机制）。
         const int raise_right   = kLiftFlatAngle - a;                        // a=30 -> 60
+        const int assist_right  = kLiftFlatAngle - kAssistFootDeg;          // 75
         const int support_right = kLiftFlatAngle - kSupportTiltDeg * kSupportTiltSign; // 45
-        const int assist_right  = kLiftFlatAngle + kAssistHipDeg * kAssistHipSign;     // 115
-        const int raise   = right ? raise_right   : MirrorForRight(raise_right);
-        const int support = right ? support_right : MirrorForRight(support_right);
-        const int assist  = right ? assist_right  : MirrorForRight(assist_right);      // 65
+        const int raise   = right ? raise_right   : MirrorForRight(raise_right);    // 120
+        const int assist  = right ? assist_right  : MirrorForRight(assist_right);   // 105
+        const int support = right ? support_right : MirrorForRight(support_right);  // 135
 
         int pose[SERVO_COUNT];
-        FillHomeAngles(pose);            // LL=RL=LF=RF=90，双手中立
+        FillHomeAngles(pose);            // LL=RL=LF=RF=90，双手中立 → 髋全程不动
 
-        const int lift_idx   = right ? RIGHT_FOOT : LEFT_FOOT;  // 抬起侧脚踝（唯一会动的）
-        const int lean_idx   = right ? LEFT_FOOT  : RIGHT_FOOT; // 支撑侧脚踝
-        const int assist_idx = right ? RIGHT_LEG  : LEFT_LEG;   // 抬起侧髋（辅助力矩）
+        const int lift_idx = right ? RIGHT_FOOT : LEFT_FOOT;   // 抬起侧脚踝（唯一会动的）
+        const int lean_idx = right ? LEFT_FOOT  : RIGHT_FOOT;  // 支撑侧脚踝
 
         otto_.SetRestState(false);       // 让随后的 Home() 不会误判"已在归位态"
 
-        // ①a 先给抬起侧髋辅助角，帮机身启动侧倾（另一条髋保持 90）
-        pose[assist_idx] = assist;
+        // ①a 抬起脚脚踝先给一个借力角，卸掉这条腿的支撑（辅助力度）
+        pose[lift_idx] = assist;
         otto_.MoveServos(t / 2, pose);
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
-        ESP_LOGI(TAG, "抬%s脚 ①a辅助: LL=%d LF=%d RL=%d RF=%d（抬起侧髋 %d°，辅助侧身）",
+        ESP_LOGI(TAG, "抬%s脚 ①a借力: LL=%d LF=%d RL=%d RF=%d（抬起脚先给 %d°，髋保持90）",
                  right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
                  pose[RIGHT_LEG], pose[RIGHT_FOOT], assist);
 
-        // ①b 支撑脚脚踝大幅翻转，机身绕它明显斜过去；抬起脚仍水平贴地
+        // ①b【关键】两脚同时到位：支撑脚侧倾 + 抬起脚离地。
+        //     抬起脚不再水平点地当第二支点，机身才能绕支撑脚真正侧过来。
         pose[lean_idx] = support;
-        pose[lift_idx] = kLiftFlatAngle;
+        pose[lift_idx] = raise;
         otto_.MoveServos(t, pose);
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
-        ESP_LOGI(TAG, "抬%s脚 ①b侧倾: LL=%d LF=%d RL=%d RF=%d（支撑脚斜 %d°）",
+        ESP_LOGI(TAG, "抬%s脚 ①b侧倾离地: LL=%d LF=%d RL=%d RF=%d（支撑脚斜 %d°，两脚同步）",
                  right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
                  pose[RIGHT_LEG], pose[RIGHT_FOOT], kSupportTiltDeg);
 
-        // ② 图2：抬起脚翻起离地
-        pose[lift_idx] = raise;
-        otto_.MoveServos(t_half, pose);
-        vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
-        ESP_LOGI(TAG, "抬%s脚 ②离地: LL=%d LF=%d RL=%d RF=%d",
-                 right ? "右" : "左", pose[LEFT_LEG], pose[LEFT_FOOT],
-                 pose[RIGHT_LEG], pose[RIGHT_FOOT]);
-
         // ③ 图3【调皮互动】：快晃 rep 下 → 停 0.5s → 再快晃 rep 下
-        //    循环里只改 pose[lift_idx]，其余 5 路（含辅助髋、支撑脚）全程锁死。
+        //    循环里只改 pose[lift_idx]，其余 5 路（含两条髋、支撑脚）全程锁死。
+        //    组间停顿时抬起脚停在 raise（举着不落地），侧身姿态保持不散。
         ESP_LOGI(TAG,
                  "抬%s脚 ③调皮晃: %s %d<->%d，每组 %d 下 × %d 组，组间停 %dms（半程 %dms，其余锁死）",
                  right ? "右" : "左", right ? "RF" : "LF",
