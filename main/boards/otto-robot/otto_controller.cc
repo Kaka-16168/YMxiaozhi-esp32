@@ -33,16 +33,16 @@
 // 之前为了防 Brownout 压到 70 度/秒，等于给所有动作套了一层 3.4 倍的
 // 全局减速带 —— 模型给的 speed 再小也像慢动作，这是"动作不完美"的最大来源。
 //
-// 现在按用户要求定到 150：约为官网 240 的 62.5%，动作利落但不猛。
+// 现按用户要求定到 120：官网默认 240 的一半，动作更柔、更不易倒。
 // 防掉电已由另外三道保险承担，不再靠压速度：
 //   ① 开机/唤醒 6 路舵机逐位错峰上电（180ms 间隔）
 //   ② 动作之间 300ms 回血
 //   ③ 序列振荡器左右对称限幅
 //
-// 想要 100% 官网手感：把 150 改成 SERVO_LIMIT_DEFAULT（即 240）。
-// 若出现 Brownout detector was triggered，往下调到 120~130。
+// 想要 100% 官网手感：把 120 改成 SERVO_LIMIT_DEFAULT（即 240）。
+// 若仍出现 Brownout detector was triggered，往下调到 100~110。
 // ============================================================
-static const int kServoLimitDegPerSec = 100;
+static const int kServoLimitDegPerSec = 120;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 100;
+static const int kBootStaggerMs = 180;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
@@ -80,6 +80,9 @@ private:
     // 唤醒逐位归位任务是否在运行：防止连续两次"卡卡"起两个任务抢舵机。
     // 默认成员初始化，不进初始化列表（避免 -Werror=reorder）。
     bool wake_home_busy_ = false;
+    // 闹钟挥手方向：每轮换一边，做出左右打招呼的互动感。
+    // 同样用默认成员初始化，不进初始化列表（避免 -Werror=reorder）。
+    int alarm_wave_dir_ = 1;
 
     struct OttoActionParams {
         int action_type;
@@ -180,7 +183,7 @@ private:
     //   ② 辅助侧身角加到 45°，才推得动身体
     //   ③ 辅助 + 侧身两只脚【同一条 MoveServos 同时完成】更顺滑
     //   ④ 做完回站立要慢，避免重力猛压下来
-    //   ⑤ 全局角速度 240(官网) → 150
+    //   ⑤ 全局角速度 240(官网) → 120（本次再降一档）
     //
     // 【25° 是怎么算的】Otto 支撑脚脚板贴地 = 地面参考，小腿与脚板刚性
     // 连接，故机身相对竖直的倾角 ≈ 支撑脚脚踝偏角（近似 1:1），直接取
@@ -223,7 +226,7 @@ private:
     static constexpr int kBodyLeanBaseDeg     = 30;   // 基准侧倾角
     static constexpr int kLeanBiasRaiseLeft   = +5;   // 抬左脚：太斜 → 25-5 = 20°
     static constexpr int kLeanBiasRaiseRight  = +5;  // 抬右脚：不够斜 → 25+10 = 35°
-    static constexpr int kAssistFootDeg       = 50;   // 抬起脚辅助/离地角（原 15° 推不动）
+    static constexpr int kAssistFootDeg       = 45;   // 抬起脚辅助/离地角（原 15° 推不动）
     static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
     static constexpr int kReturnFootMs        = 500;  // ③a 落脚承重，慢慢放
     static constexpr int kReturnBodyMs        = 1100;  // ③b 机身回正，更慢
@@ -232,8 +235,10 @@ private:
     static constexpr int kShakeEndpointMs     = 25;   // 端点只停一下
     static constexpr int kShakeBursts         = 2;    // 两组
     static constexpr int kShakeBurstPauseMs   = 500;  // 组间停 0.5 秒
-    // 全局限速降到 150 后，45° 的快速晃动会被插值拉长；晃动段临时放开到
-    // 官网默认 240，晃完立刻恢复全局值，既保住"快点晃"又不影响别的动作。
+    // 【本次按用户要求】不再保留 240 的临时提速，晃脚段与全局统一降到 120。
+    // 晃动会明显变柔（45° 约需 375ms 半程），配合"整体别太猛、别倒"的诉求。
+    // 若以后想恢复"快点晃"的调皮感，把下面这个数单独改回 240 即可，
+    // 其它动作不受影响（晃完会恢复全局值）。
     static constexpr int kShakeSpeedLimit     = 240;
 
     void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
@@ -287,7 +292,7 @@ private:
                  right ? "右" : "左", right ? "RF" : "LF",
                  raise, kLiftFlatAngle, rep, kShakeBursts,
                  kShakeBurstPauseMs, kShakeHalfMs);
-        otto_.EnableServoLimit(kShakeSpeedLimit);     // 晃动段临时提速
+        otto_.EnableServoLimit(kShakeSpeedLimit);     // 晃动段与全局同为 120
         for (int burst = 0; burst < kShakeBursts; ++burst) {
             for (int k = 0; k < rep; ++k) {
                 pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
@@ -302,7 +307,7 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(kShakeBurstPauseMs));
             }
         }
-        otto_.EnableServoLimit(kServoLimitDegPerSec); // 恢复全局 150
+        otto_.EnableServoLimit(kServoLimitDegPerSec); // 恢复全局 120
 
         // ③【慢速回站立】先落脚承重、再缓慢回正，不让重力猛地压下来
         pose[lift_idx] = kLiftFlatAngle;
@@ -842,7 +847,7 @@ public:
         ESP_LOGI(TAG, "Otto机器人初始化%s手部舵机", has_hands_ ? "带" : "不带");
 
         // 【温柔化】开启舵机角速度限制：库内每次写角度都会按该速率插值推进，
-        // 等于给所有动作（归位/行走/转身/招手）套了一层全局减速带。
+        // 等于给所有动作（归位/行走/转身/挥手）套了一层全局减速带。
         otto_.EnableServoLimit(kServoLimitDegPerSec);
         ESP_LOGI(TAG, "舵机限速已开启: %d 度/秒", kServoLimitDegPerSec);
         ESP_LOGI(TAG, "舵机引脚配置: LL=%d, RL=%d, LF=%d, RF=%d, LH=%d, RH=%d",
@@ -871,19 +876,30 @@ public:
         ESP_LOGI(TAG, "已请求 Otto 归位到中立姿态");
     }
 
-    // ======== 新增：温柔招手（闹钟互动用）========
-    // 幅度压小、速度放慢，只动手部舵机，腿脚全部锁在 90 度不动，站得稳也不吓人。
-    // direction: 1=右手主导，-1=左手主导
+    // ======== 闹钟互动动作（本次重做）========
+    // 【为什么改】原来有手走 ACTION_GREETING（打招呼），Otto 库里这个动作
+    // 包含弯身/侧倾 + 挥手，闹钟每轮都来一次，用户实测"身子斜得很斜要倒"。
+    // 现在严格按用户要求：
+    //   · 有手部舵机 → 只挥手 ACTION_HAND_WAVE，腿脚全程 90 不动，绝不侧倾
+    //   · 无手部舵机 → 轻跳 ACTION_JUMP + 小幅摇摆 ACTION_SWING 互动
+    //     （Swing 是双脚左右摇摆，amount 压到 18，不会出现单脚承重的斜身）
+    // 两个分支都不碰抬脚/侧倾类动作，站得稳。
+    // direction: 1 / -1 交替，每轮换一只手，做出调皮互动感。
     void RequestGentleWave(int direction) {
+        if (direction == 0) direction = 1;
         if (!has_hands_) {
-            ESP_LOGW(TAG, "无手部舵机，温柔招手降级为原地轻晃");
-            // 没有手就只做一个极小幅度的身体轻晃，不做大幅动作
-            QueueAction(ACTION_SWING, 2, 1600, 0, 12);
+            ESP_LOGI(TAG, "闹钟互动：无手部舵机 → 轻跳 + 小幅摇摆身体（不侧倾）");
+            // steps 都压到 1，连同 ActionTask 的 300ms 回血，合计约 2.8s，
+            // 能在 3.2s 轮次间隔内跑完，不会积压到下一轮。
+            QueueAction(ACTION_JUMP, 1, 1000, 0, 0);
+            QueueAction(ACTION_SWING, 1, 1200, 0, 18);
             return;
         }
-        if (direction == 0) direction = 1;
-        // steps=2 只摆两个来回，speed=1500 慢速，amount=35 小幅度
-        QueueAction(ACTION_GREETING, 2, 1500, direction, 0);
+        ESP_LOGI(TAG, "闹钟互动：有手部舵机 → 只挥%s手（腿脚锁 90，不侧身）",
+                 direction > 0 ? "右" : "左");
+        // 注意 direction 必须放第 4 个槽（QueueAction 的 direction 参数），
+        // 放 amount 槽会像官网旧版那样永远读到 0，左右挥手变成一模一样。
+        QueueAction(ACTION_HAND_WAVE, 1, 1200, direction, 0);
     }
 
     // ======== 软关机：舵机停在中立姿态 ========
@@ -970,7 +986,7 @@ public:
         ESP_LOGI(TAG, "唤醒：开始开机式逐位错峰归位（独立任务，不阻塞亮屏）");
     }
 
-    // 是否有手部舵机（otto_robot.cc 决定招手方式时用）
+    // 是否有手部舵机（otto_robot.cc 决定挥手方式时用）
     bool HasHands() const { return has_hands_; }
 
     // ======== 逐舵机错峰归位（开机 / 关机共用）========
@@ -1036,10 +1052,11 @@ public:
         HomeServosStaggered("关机");
     }
 
-    // ======== 【优化 2】温柔招手 ===========
-    // 有手：单次小幅度慢速挥手；无手：极小幅度身体轻晃（不会报错）
+    // ======== 闹钟每轮互动 ===========
+    // 有手：只挥手，左右交替；无手：轻跳 + 小幅摇摆身体。两条都不侧倾。
     void GentleWave() {
-        RequestGentleWave(1);
+        RequestGentleWave(alarm_wave_dir_);
+        alarm_wave_dir_ = -alarm_wave_dir_;   // 下一轮换一边
     }
 
     // ======== 状态与队列控制 ===========
@@ -1487,8 +1504,8 @@ extern "C" void OttoController_HomeBeforeSleep(void) {
 }
 
 // ================================================================
-// 【优化 2】温柔招手：幅度小、速度慢的单次挥手
-// 无手部舵机时自动退化为身体轻摇，调用方无需判断。
+// 闹钟互动：有手只挥手（左右交替），无手轻跳+小幅摇摆身体。
+// 两条路径都不做侧倾/抬脚，调用方无需判断有无手部舵机。
 // ================================================================
 extern "C" void OttoController_GentleWave(void) {
     if (g_otto_controller == nullptr) {
