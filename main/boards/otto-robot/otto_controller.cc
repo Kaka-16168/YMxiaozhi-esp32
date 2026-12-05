@@ -222,7 +222,7 @@ private:
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
     static constexpr int kBodyLeanBaseDeg     = 30;   // 基准侧倾角
     static constexpr int kLeanBiasRaiseLeft   = +5;   // 抬左脚：太斜 → 25-5 = 20°
-    static constexpr int kLeanBiasRaiseRight  = +10;  // 抬右脚：不够斜 → 25+10 = 35°
+    static constexpr int kLeanBiasRaiseRight  = +5;  // 抬右脚：不够斜 → 25+10 = 35°
     static constexpr int kAssistFootDeg       = 50;   // 抬起脚辅助/离地角（原 15° 推不动）
     static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
     static constexpr int kReturnFootMs        = 500;  // ③a 落脚承重，慢慢放
