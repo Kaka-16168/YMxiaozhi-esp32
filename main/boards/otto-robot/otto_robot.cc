@@ -473,7 +473,8 @@ extern void InitializeOttoController(const HardwareConfig& hw_config);
 extern "C" {
 // 开机：把 6 个舵机逐个、错开时间拉回中位，避免同时上电冲击电流把板子拖重启
 void OttoController_BootHomeSequence(void);
-// 温柔招手互动（无手部舵机时自动退化为身体轻摇，不会报错）
+// 闹钟互动：有手部舵机只挥手（左右交替），无手部舵机轻跳+小幅摇摆身体
+// 两条路径都不做侧倾/抬脚，站得稳
 void OttoController_GentleWave(void);
 // 软关机前：等动作收尾 + 6 个舵机逐位错峰归位（阻塞，返回时已全部复位）
 void OttoController_HomeBeforeSleep(void);
@@ -1147,13 +1148,13 @@ public:
 private:
 
     // ============================================================
-    // 【优化 2】闹钟：播报 3 次 + 温柔招手
+    // 【闹钟】播报 3 次 + 轻量互动（有手挥手 / 无手轻跳摇摆，均不侧倾）
     // 用 tick 定时器驱动状态机，全程不阻塞任何任务，
     // 所以播报期间语音唤醒、按按键、关机都照样能打断。
     // ============================================================
     // 【修复6】节拍回调只负责"起一个任务"，不自己干活。
     // 原来回调直接调 AlarmTick()，而 AlarmTick 里有 vTaskDelay(700ms) 和
-    // 一次招手动作（可能持续数秒）。ESP-Timer 是【单个】共享任务，
+    // 一次互动动作（可能持续数秒）。ESP-Timer 是【单个】共享任务，
     // 回调赖着不走，期间所有 esp_timer 用户全部被堵死——
     // 闹钟自己续挂的下一轮、其它组件的定时器都排不上队。
     // 这就是"闹钟只响一声 / 关不掉"的另一个独立成因。
@@ -1293,7 +1294,7 @@ private:
 
         // 软关机态被闹钟叫醒：亮屏 + 解除待机闸门。
         // QueueAction 在 is_asleep_ 时会拒绝所有动作（关机后舵机确实不动），
-        // 不先 Wakeup() 的话下面那句招手会被直接丢掉，只剩屏幕在闪。
+        // 不先 Wakeup() 的话下面那次互动动作会被直接丢掉，只剩屏幕在闪。
         if (screen_off_ || backlight_dimmed_) {
             TurnScreenOn();
             OttoController_Wakeup();
@@ -1317,10 +1318,11 @@ private:
         const std::string speech = BuildAlarmSpeech(alarm_name_);
         AnnounceAlarmSpeech(speech, true);
 
-        // 关机可能在延时期间发生，再确认一次，别在关机后还抬手
+        // 关机可能在延时期间发生，再确认一次，别在关机后还做互动动作
         if (!alarm_active_) {
             return;
         }
+        // 有手只挥手、无手轻跳+小幅摇摆，均不侧倾（替代原来会弯身侧倒的 Greeting）
         OttoController_GentleWave();
 
         // 本轮收尾，隔 kAlarmIntervalMs 再播下一轮（播满 3 轮由 StopAlarmSequence 收）
@@ -1343,7 +1345,7 @@ private:
         // 【修复2】等正在播报的那一轮真正退出，再往下走。
         // 标志已经置 false，播报任务会在 700ms 延时后自行结束；这里最多等 1.2 秒。
         // 不等的话，关机任务紧接着就进入待机，而播报任务还在
-        // 队列里塞招手动作 —— 唤醒后这些积压动作会突然一起冒出来。
+        // 队列里塞互动动作 —— 唤醒后这些积压动作会突然一起冒出来。
         // 【修复】第 3 轮播完时是【播报任务自己】调进来的，若这里也去等
         // alarm_tick_task_ 退出，就是"任务等自己"，必然白等 1.2 秒再打一条
         // "未在 1.2s 内退出"的假警告。只有从别的上下文（关机/唤醒/重设闹钟）
@@ -1365,7 +1367,7 @@ private:
         alarm_round_ = 0;
 
         if (settle && !screen_off_) {
-            OttoController_ClearQueue();      // 丢掉还没播完的招手，别攒着一股脑补
+            OttoController_ClearQueue();      // 丢掉还没播完的互动，别攒着一股脑补
             if (display_ != nullptr) {
                 SafeEmotion("neutral");
                 display_->SetChatMessage("system", "");
@@ -1415,10 +1417,10 @@ private:
     void InitializeCustomMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        // 1. 闹钟：屏幕显示语义话术 + 语义铃声 3 轮 + 温柔招手
+        // 1. 闹钟：屏幕显示语义话术 + 语义铃声 3 轮 + 挥手/摇摆互动
         mcp_server.AddTool(
             "self.Alarm",
-            "设置一个闹钟。到点后设备【自动显示提醒文字、播放对应铃声并招手三轮】，无需模型再念："
+            "设置一个闹钟。到点后设备【自动显示提醒文字、播放对应铃声，并做三轮轻量互动动作】，无需模型再念，也不要再自行下发动作："
             "“起床/早起”→“主人，该起床了”，“上班/工作/出门”→“主人，该上班了”，"
             "“吃药”→“主人，该吃药了”，“开会”→“主人，该开会了”，"
             "“吃饭/运动/学习”等同理；未匹配时默认“主人，时间到了”，自定义名称显示作“主人，<名称>”。"
@@ -1578,7 +1580,7 @@ public:
 
 private:
     static constexpr int kAlarmMaxRounds = 3;      // 播报轮数
-    static constexpr int kAlarmIntervalMs = 3200;  // 每轮间隔：说话 + 招手约 2.5s，留余量
+    static constexpr int kAlarmIntervalMs = 3200;  // 每轮间隔：说话 + 互动约 2.8s，留余量
 
     void InitializeWebSocketControlServer() {
         ws_control_server_ = new WebSocketControlServer();
