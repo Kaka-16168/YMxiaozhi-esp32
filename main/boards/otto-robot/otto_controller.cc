@@ -42,7 +42,7 @@
 // 想要 100% 官网手感：把 120 改成 SERVO_LIMIT_DEFAULT（即 240）。
 // 若仍出现 Brownout detector was triggered，往下调到 100~110。
 // ============================================================
-static const int kServoLimitDegPerSec = 120;
+static const int kServoLimitDegPerSec = 100;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 180;
+static const int kBootStaggerMs = 100;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
@@ -65,6 +65,38 @@ static const int kGaitSpeedMin = 100;     // 官方范围 100~3000，默认 700
 static const int kGaitSpeedMax = 3000;
 static const int kGaitAmountMax = 170;    // 官方范围 0~170，默认 30
 static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
+// ============================================================
+// 【本次修复】按官方使用说明的"动作级物理安全幅度"
+// ------------------------------------------------------------
+// MCP 工具为兼容官方协议，amount 声明仍是 0~170。但官方每个动作真正
+// 允许的物理幅度并不一样（ottodiy.tech/docs/usage）：
+//   · whirlwind_leg 旋风腿：踢腿幅度【20~40 度，默认 30】
+//   · windmill 大风车：50~90，takeoff 起飞：20~60，fitness：10~50
+//   · swing/moonwalk/updown 虽写 0~170，但默认值只有 30/25/20
+// 旧代码把 12 个动作的 params.amount 裸透传给库函数，模型随手给
+// 80/100/170 就变成机身侧倾 100° 以上 —— 这就是"抖腿快倒下"的根因。
+//
+// 注意与之前被否掉的"全局一刀切"区别：那是把 speed≥1500 / amount≤25 /
+// steps≤3 套在【所有】动作上，官方示例全被改写。这里只按动作类别限，
+// 手臂类仍可到 90，walk/turn 的 arm_swing 仍可到 170，一刀不切。
+//
+// 【官方 ShakeLeg 源码实测角度】otto_movements.cc 里右腿默认关键帧是
+//   {90, 90, 58, 35} / {90, 90, 58, 120} / {90, 90, 58, 60}
+// 髋 LL/RL 全程 90 不动；支撑脚 LF 90→58 = 偏 32°，这就是官方的"身子斜"；
+// 抬起脚 RF 在 35/120/60 之间晃。Bend 源码还特意注明
+// `Not 65. Otto is unbalanced`、`Fixed parameter to avoid falls`，
+// 即官方明确避开 65° 这种失衡角，并用固定 800ms 周期防摔。
+// 我们板级 LiftFoot 的侧倾是抬左脚 20° / 抬右脚 35°，正好落在官方
+// 32° 附近，是合理的，本次不动它。
+// ============================================================
+static const int kAmountCapWhirlwind = 40;   // 官方 20~40，默认 30（最易倒的动作）
+static const int kAmountCapLean      = 45;   // 腿部承重/侧倾类：摇摆/太空步/上下/踮脚/抖动等
+static const int kAmountCapWindmill  = 90;   // 官方 50~90，默认 70
+static const int kAmountCapTakeoff   = 60;   // 官方 20~60，默认 40
+static const int kAmountCapFitness   = 50;   // 官方 10~50，默认 25
+static const int kLeanStepCap        = 12;   // 连续侧倾动作的步数上限，防长时间反复歪
+static const int kLeanSpeedMinMs     = 350;  // 腿部承重动作最小周期，防 period=100 猛冲
+
 // 【对齐官网】官网 Turn 直接吃 params.speed，没有任何专属下限。
 // 之前这里设了 kTurnSpeedMin=900，模型按文档给的 700 会被抬到 900，
 // 转身比官网慢且"不到位"。现统一走 ClampGaitSpeed(100~3000)。
@@ -148,6 +180,24 @@ private:
         if (steps < 1) return 1;
         if (steps > kStepCountMax) return kStepCountMax;
         return steps;
+    }
+
+    // ======== 【本次新增】动作级物理安全钳制 ========
+    // 只对"会让机身侧倾/单脚承重"的腿部动作生效；手臂类和 arm_swing 不压。
+    static int CapAt(int v, int cap) { return v > cap ? cap : (v < 0 ? 0 : v); }
+    static int ClampLeanAmount(int amount) {
+        return CapAt(ClampGaitAmount(amount), kAmountCapLean);
+    }
+    static int ClampActionAmount(int amount, int cap) {
+        return CapAt(ClampGaitAmount(amount), cap);
+    }
+    static int ClampLeanSteps(int steps) {
+        int s = ClampStepCount(steps);
+        return s > kLeanStepCap ? kLeanStepCap : s;
+    }
+    static int ClampLeanSpeed(int speed) {
+        int t = ClampGaitSpeed(speed);
+        return t < kLeanSpeedMinMs ? kLeanSpeedMinMs : t;
     }
 
     // ======== 【镜像修复】左右舵机角度语义 ========
@@ -434,6 +484,24 @@ private:
                                             amplitude[LEFT_FOOT]  = kMaxSimultaneousAmp;
                                             amplitude[RIGHT_FOOT] = kMaxSimultaneousAmp;
                                         }
+
+                                        // 【本次修复】Execute2 以 center 为中心做 ±amplitude 振荡。
+                                        // 旧代码只分别校验 center∈[0,180]、amp∈[10,90]，没校验两者
+                                        // 之和：例如 o:{lf:20} + a:{lf:60} 会算出 -40 度，
+                                        // o:{rf:170} + a:{rf:60} 会算出 230 度，库写出越界角度，
+                                        // 轻则舵机堵转打齿、重则机身猛地翻倒。
+                                        // 这里把每路振幅夹到"离 0/180 两端最近的距离"以内。
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            if (amplitude[j] <= 0) continue;
+                                            int room = center_angle[j] < (180 - center_angle[j])
+                                                           ? center_angle[j] : (180 - center_angle[j]);
+                                            if (room < 0) room = 0;
+                                            if (amplitude[j] > room) {
+                                                ESP_LOGW(TAG, "舵机%d 中心%d°+振幅%d° 越界，振幅限到 %d°",
+                                                         j, center_angle[j], amplitude[j], room);
+                                                amplitude[j] = room;
+                                            }
+                                        }
                                         
                                         // 读取相位差（短键名 "ph"，单位为度，转换为弧度）
                                         cJSON* phase_item = cJSON_GetObjectItem(osc_item, "ph");
@@ -560,52 +628,69 @@ private:
                     }
                 } else {
                     // 执行预定义动作
+                    // 【本次修复】所有动作在这里统一做一次参数归一：
+                    //   · steps/speed 先按官方范围兜底（WebSocket 直连可绕过 MCP 的 Property 限制）
+                    //   · 腿部承重动作再叠一层物理安全帽，手臂类与 arm_swing 不压
+                    // 旧代码只有 WALK/TURN 用了 Clamp，其余 12 个动作把 params.amount
+                    // / params.steps 裸传给库函数，模型给 170 就会侧倾到快倒。
+                    const int steps_all   = ClampStepCount(params.steps);
+                    const int steps_lean  = ClampLeanSteps(params.steps);
+                    const int speed_all   = ClampGaitSpeed(params.speed);
+                    const int speed_lean  = ClampLeanSpeed(params.speed);
+                    const int amt_all     = ClampGaitAmount(params.amount);
+                    const int amt_lean    = ClampLeanAmount(params.amount);
+                    const int amt_whirl   = ClampActionAmount(params.amount, kAmountCapWhirlwind);
+                    const int amt_wind    = ClampActionAmount(params.amount, kAmountCapWindmill);
+                    const int amt_takeoff = ClampActionAmount(params.amount, kAmountCapTakeoff);
+                    const int amt_fit     = ClampActionAmount(params.amount, kAmountCapFitness);
+                    // direction 就地归一到 -1/0/1：MCP Property 已限制，但 WebSocket
+                    // 直连可绕过。库函数内部多是 if(dir==LEFT)/else 分支，异常值会让
+                    // 动作走未定义的默认路径。一处改写覆盖下面所有 case。
+                    if (params.direction < -1) params.direction = -1;
+                    if (params.direction >  1) params.direction =  1;
+                    ESP_LOGI(TAG, "动作参数归一: steps=%d/%d speed=%d/%d amount=%d(腿%d/旋风%d/大风车%d/起飞%d/健身%d)",
+                             steps_all, steps_lean, speed_all, speed_lean,
+                             amt_all, amt_lean, amt_whirl, amt_wind, amt_takeoff, amt_fit);
                     switch (params.action_type) {
                         case ACTION_WALK:
-                            // 【温柔化】慢速 + 小幅 + 少步，落地冲击最小
-                            controller->otto_.Walk(ClampStepCount(params.steps),
-                                                   ClampGaitSpeed(params.speed),
-                                                   params.direction,
-                                                   ClampGaitAmount(params.amount));
+                            // amount 在这里是 arm_swing（手臂摆动），不承重，保留官方 0~170。
+                            controller->otto_.Walk(steps_all, speed_all, params.direction, amt_all);
                             break;
                         case ACTION_TURN:
-                            // 【对齐官网】Turn(steps, speed, direction, amount) 原样透传：
-                            //   · 不再把 amount 除以 2（原来转身只有一半幅度）
-                            //   · 不再用 ClampTurnSpeed 把 700 抬到 900
-                            // 防失稳交给逐位上电 + 300ms 回血 + 对称限幅，不靠砍参数。
-                            controller->otto_.Turn(ClampStepCount(params.steps),
-                                                   ClampGaitSpeed(params.speed),
-                                                   params.direction,
-                                                   ClampGaitAmount(params.amount));
+                            // 对齐官网：不再把 amount 除以 2、不再把 speed 抬到 900。
+                            // amount 同样是 arm_swing，保留官方 0~170。
+                            controller->otto_.Turn(steps_all, speed_all, params.direction, amt_all);
                             break;
                         case ACTION_JUMP:
-                            controller->otto_.Jump(params.steps, ClampGaitSpeed(params.speed));
+                            controller->otto_.Jump(steps_lean, speed_lean);
                             break;
                         case ACTION_SWING:
-                            controller->otto_.Swing(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            // 官方默认 30；旧代码裸传 170 → 机身左右甩到快倒。限到 45。
+                            controller->otto_.Swing(steps_lean, speed_lean, amt_lean);
                             break;
                         case ACTION_MOONWALK:
-                            controller->otto_.Moonwalker(params.steps, ClampGaitSpeed(params.speed), params.amount,
-                                                         params.direction);
+                            // 官方默认 25，同上限到 45。
+                            controller->otto_.Moonwalker(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_BEND:
-                            controller->otto_.Bend(params.steps, ClampGaitSpeed(params.speed), params.direction);
+                            // 库内是固定关键帧（官方源码注明 "Fixed parameter to avoid falls"），
+                            // 不接受 amount，只需把 steps/speed 兜底。
+                            controller->otto_.Bend(steps_lean, speed_lean, params.direction);
                             break;
                         case ACTION_SHAKE_LEG:
-                            // 不再用库内 ShakeLeg()：它的左右分支不对称，
-                            // 且 speed 未兜底，period 过小会瞬间跑完看着像"没动"。
-                            // 改由板级 LiftFoot() 按 direction 选左右，
-                            // 用与 lift_left/right_foot 完全相同的固定角度姿态。
+                            // 官方 ShakeLeg 关键帧 {90,90,58,35}：髋不动、支撑脚偏 32°。
+                            // 板级 LiftFoot 已实现同一机制（抬左 20° / 抬右 35° 侧倾），
+                            // 且左右严格镜像，比库内不对称分支更稳，继续用它。
+                            // LiftFoot 内部还有自己的封顶，这里只传归一后的值。
                             controller->LiftFoot(params.direction < 0,
-                                                 params.amount > 0 ? params.amount : 30,
-                                                 ClampGaitSpeed(params.speed),
-                                                 params.steps);
+                                                 amt_lean > 0 ? amt_lean : 30,
+                                                 speed_lean, steps_lean);
                             break;
                         case ACTION_LIFT_LEFT_FOOT:
-                            controller->LiftFoot(false, params.amount, ClampGaitSpeed(params.speed), params.steps);
+                            controller->LiftFoot(false, amt_lean, speed_lean, steps_lean);
                             break;
                         case ACTION_LIFT_RIGHT_FOOT:
-                            controller->LiftFoot(true, params.amount, ClampGaitSpeed(params.speed), params.steps);
+                            controller->LiftFoot(true, amt_lean, speed_lean, steps_lean);
                             break;
                         case ACTION_SIT:
                             controller->otto_.Sit();
@@ -624,73 +709,85 @@ private:
                             controller->otto_.Showcase();
                             break;
                         case ACTION_UPDOWN:
-                            controller->otto_.UpDown(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            // 官方默认 20；旧代码裸传 170 → 上下起伏过大失衡。
+                            controller->otto_.UpDown(steps_lean, speed_lean, amt_lean);
                             break;
                         case ACTION_TIPTOE_SWING:
-                            controller->otto_.TiptoeSwing(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            controller->otto_.TiptoeSwing(steps_lean, speed_lean, amt_lean);
                             break;
                         case ACTION_JITTER:
-                            controller->otto_.Jitter(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            // 官方建议 small T；这里给 350ms 下限防冲击，幅度同 45 帽。
+                            controller->otto_.Jitter(steps_lean, speed_lean, amt_lean);
                             break;
                         case ACTION_ASCENDING_TURN:
-                            controller->otto_.AscendingTurn(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            controller->otto_.AscendingTurn(steps_lean, speed_lean, amt_lean);
                             break;
                         case ACTION_CRUSAITO:
-                            controller->otto_.Crusaito(params.steps, ClampGaitSpeed(params.speed), params.amount,
-                                                       params.direction);
+                            controller->otto_.Crusaito(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_FLAPPING:
-                            controller->otto_.Flapping(params.steps, ClampGaitSpeed(params.speed), params.amount,
-                                                       params.direction);
+                            controller->otto_.Flapping(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_WHIRLWIND_LEG:
-                            controller->otto_.WhirlwindLeg(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                            // ★ 本次核心：官方 whirlwind_leg 踢腿幅度只允【20~40，默认 30】。
+                            // 旧代码把通用 amount(0~170) 裸传，模型给 100 就是踢 100°，
+                            // 机身单脚承重侧倾到快倒 —— 用户反馈的"抖腿快倒下"就是它。
+                            // 现在硬限 40，并给 period 350ms 下限。
+                            controller->otto_.WhirlwindLeg(steps_lean, speed_lean, amt_whirl);
                             break;
                         case ACTION_HANDS_UP:
                             if (controller->has_hands_) {
-                                controller->otto_.HandsUp(ClampGaitSpeed(params.speed), params.direction);
+                                controller->otto_.HandsUp(speed_all, params.direction);
                             }
                             break;
                         case ACTION_HANDS_DOWN:
                             if (controller->has_hands_) {
-                                controller->otto_.HandsDown(ClampGaitSpeed(params.speed), params.direction);
+                                controller->otto_.HandsDown(speed_all, params.direction);
                             }
                             break;
                         case ACTION_HAND_WAVE:
                             if (controller->has_hands_) {
-                                controller->otto_.HandWave( params.direction);
+                                controller->otto_.HandWave(params.direction);
                             }
                             break;
                         case ACTION_WINDMILL:
                             if (controller->has_hands_) {
-                                controller->otto_.Windmill(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                                // 官方 50~90 默认 70；手臂动作不承重，上限给到 90。
+                                controller->otto_.Windmill(steps_all, speed_all, amt_wind);
                             }
                             break;
                         case ACTION_TAKEOFF:
                             if (controller->has_hands_) {
-                                controller->otto_.Takeoff(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                                // 官方 20~60 默认 40。
+                                controller->otto_.Takeoff(steps_all, speed_all, amt_takeoff);
                             }
                             break;
                         case ACTION_FITNESS:
                             if (controller->has_hands_) {
-                                controller->otto_.Fitness(params.steps, ClampGaitSpeed(params.speed), params.amount);
+                                // 官方 10~50 默认 25。
+                                controller->otto_.Fitness(steps_all, speed_all, amt_fit);
                             }
                             break;
                         case ACTION_GREETING:
                             if (controller->has_hands_) {
-                                controller->otto_.Greeting(params.direction, params.steps);
+                                // 库签名 Greeting(dir, steps)，steps 在这里也要兜底：
+                                // 100 次打招呼会把闹钟/关机等后续动作堵在队列里很久。
+                                controller->otto_.Greeting(params.direction, steps_lean);
                             }
                             break;
                         case ACTION_SHY:
                             if (controller->has_hands_) {
-                                controller->otto_.Shy(params.direction, params.steps);
+                                controller->otto_.Shy(params.direction, steps_lean);
                             }
                             break;
                         case ACTION_HOME:
                             controller->otto_.Home(true);
                             break;
                     }
-                    if(params.action_type != ACTION_SIT){
+                    // 【本次修复】官方文档明确："例外: sit（坐下）和 showcase（展示动作）
+                    // 执行后不会自动复位"。旧代码只放过了 ACTION_SIT，showcase 之后
+                    // 会立刻 Home()，把串联表演的收尾姿态打断、看起来像"没做完"。
+                    if (params.action_type != ACTION_SIT && params.action_type != ACTION_SHOWCASE) {
                         if (params.action_type != ACTION_HOME && params.action_type != ACTION_SERVO_SEQUENCE) {
                             UBaseType_t pending_actions =
                                 uxQueueMessagesWaiting(controller->action_queue_);
@@ -1081,6 +1178,10 @@ public:
         mcp_server.AddTool("self.otto.action",
                            "执行机器人动作。action: 动作名称；根据动作类型提供相应参数：direction: 方向，1=前进/左转，-1=后退/右转；0=左右同时"
                            "steps: 动作步数，1-100；speed: 动作速度，100-3000，数值越小越快；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
+                           "【幅度建议，避免机身侧倾倒下】whirlwind_leg 旋风腿 20-40(默认30，设备硬限40)；"
+                           "swing/moonwalk/updown/tiptoe_swing/jitter/ascending_turn/crusaito/flapping 建议20-45(设备硬限45)；"
+                           "windmill 50-90、takeoff 20-60、fitness 10-50；手臂类与 arm_swing 可到170。"
+                           "腿部动作优先用默认值，不要给 amount>60；设备会自动限幅但请按建议值下发。"
                            "基础动作：walk(行走，需steps/speed/direction/arm_swing)、turn(转身，需steps/speed/direction/arm_swing)、jump(跳跃，需steps/speed)、"
                            "swing(摇摆，需steps/speed/amount)、moonwalk(太空步，需steps/speed/direction/amount)、bend(弯曲，需steps/speed/direction)、"
                            "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；与抬脚同姿态)、"
@@ -1383,7 +1484,22 @@ public:
 
                 otto_.SetTrims(left_leg, right_leg, left_foot, right_foot, left_hand, right_hand);
 
-                QueueAction(ACTION_JUMP, 1, 500, 0, 0);
+                // 【本次修复：校准页每调一下就跳一下】
+                // 原来这里固定入队一次原地跳跃。小程序的
+                // 「校准」页 6 个滑块共用同一个 self.otto.set_trim 工具，所以不管
+                // 动左腿还是右手，都会走同一句 → 存值后跳一次。本意是给个反馈，
+                // 实际反而坏事：跳跃把脚板震离地面，看不准"站立中位"是否水平；
+                // 连点几下还会在队列里攒一堆跳跃，叠加 300ms 回血越调越乱。
+                //
+                // 改成"清掉残留动作 + 只入队一次慢速 HOME 归位"：
+                //   · SetTrims() 只改库内变量和 NVS，不会自己移动舵机，必须让
+                //     Home() 按新 trim 重新定位，页面写的"实时应用"才真看得见；
+                //   · Home 受全局角速度限速约束，会缓慢移到新中位，正好边移边看；
+                //   · 不跳、不晃、不侧倾，脚板始终贴地，校准才准；
+                //   · 走队列而非同步直调 otto_.Home()，避免和 ActionTask 抢舵机、
+                //     也避免阻塞 MCP 调用线程（小程序不会超时）。
+                ClearActionQueue();
+                QueueAction(ACTION_HOME, 1, 1000, 1, 0);   // direction=1：连手部一起复位
 
                 return "舵机 " + servo_type + " 微调设置为 " + std::to_string(trim_value) +
                        " 度，已永久保存";
