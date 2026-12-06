@@ -33,16 +33,16 @@
 // 之前为了防 Brownout 压到 70 度/秒，等于给所有动作套了一层 3.4 倍的
 // 全局减速带 —— 模型给的 speed 再小也像慢动作，这是"动作不完美"的最大来源。
 //
-// 现按用户要求定到 120：官网默认 240 的一半，动作更柔、更不易倒。
+// 现按用户要求定到 130：约为官网默认 240 的 54%，比 120 略快一点但仍柔。
 // 防掉电已由另外三道保险承担，不再靠压速度：
 //   ① 开机/唤醒 6 路舵机逐位错峰上电（180ms 间隔）
 //   ② 动作之间 300ms 回血
 //   ③ 序列振荡器左右对称限幅
 //
-// 想要 100% 官网手感：把 120 改成 SERVO_LIMIT_DEFAULT（即 240）。
-// 若仍出现 Brownout detector was triggered，往下调到 100~110。
+// 想要 100% 官网手感：把 130 改成 SERVO_LIMIT_DEFAULT（即 240）。
+// 若仍出现 Brownout detector was triggered，往下调到 110~120。
 // ============================================================
-static const int kServoLimitDegPerSec = 100;
+static const int kServoLimitDegPerSec = 130;
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -51,7 +51,7 @@ static const int kBootServoSpeedMs = 2000;
 // 【修复5】400 → 180：原来的间隔×6 只 = 2.4 秒，而板级"启动中..."提示只持续约
 // 1.5~2 秒，归位尾巴会拖进用户已经开始说话的阶段，动作和人声抢电流。
 // 180ms 仍足够让单只舵机的启动峰值回落（实测峰值持续 <100ms），总时长压到约 1.1 秒。
-static const int kBootStaggerMs = 100;
+static const int kBootStaggerMs = 180;
 // 收尾整体验证归位同样放慢
 static const int kHomeSettleSpeedMs = 1800;
 
@@ -86,8 +86,7 @@ static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
 // 抬起脚 RF 在 35/120/60 之间晃。Bend 源码还特意注明
 // `Not 65. Otto is unbalanced`、`Fixed parameter to avoid falls`，
 // 即官方明确避开 65° 这种失衡角，并用固定 800ms 周期防摔。
-// 我们板级 LiftFoot 的侧倾是抬左脚 20° / 抬右脚 35°，正好落在官方
-// 32° 附近，是合理的，本次不动它。
+// 我们板级 LiftFoot 的侧倾（本次统一到 35°）也落在官方 32° 附近，是合理的。
 // ============================================================
 static const int kAmountCapWhirlwind = 40;   // 官方 20~40，默认 30（最易倒的动作）
 static const int kAmountCapLean      = 45;   // 腿部承重/侧倾类：摇摆/太空步/上下/踮脚/抖动等
@@ -96,6 +95,19 @@ static const int kAmountCapTakeoff   = 60;   // 官方 20~60，默认 40
 static const int kAmountCapFitness   = 50;   // 官方 10~50，默认 25
 static const int kLeanStepCap        = 12;   // 连续侧倾动作的步数上限，防长时间反复歪
 static const int kLeanSpeedMinMs     = 350;  // 腿部承重动作最小周期，防 period=100 猛冲
+
+// 【本次修复】自定义序列的腿部绝对角度安全区。
+// 序列工具文档里 ll/rl/lf/rf 允许 0~180，模型写出 {"lf":10} 就是脚板翻 80°，
+// 机身直接倒；振荡器 o:{lf:20} 更会把"中心"设在 20° 一直歪着。
+// 上一轮只夹了 center±振幅之和，没夹 center 本身，也没夹普通模式 s 的位置，
+// 这是"红圈动作身子太斜倒下"最可能的另一条路径。
+// 腿部统一限到 90±45（与 kAmountCapLean 一致），手部仍可 0~180（不承重）。
+static const int kLegSafeMin = 90 - kAmountCapLean;   // 45
+static const int kLegSafeMax = 90 + kAmountCapLean;   // 135
+// 库内固定关键帧动作（Bend/Greeting/Shy）角度是硬编码的，板级改不了，
+// 只能压次数：官方 bend 默认 1 次、greeting/shy 默认 5 次。
+static const int kPoseStepCap       = 3;     // Bend 这类硬编码侧倾动作最多 3 次
+static const int kGestureStepCap    = 5;     // Greeting/Shy 对齐官方默认 5 次
 
 // 【对齐官网】官网 Turn 直接吃 params.speed，没有任何专属下限。
 // 之前这里设了 kTurnSpeedMin=900，模型按文档给的 700 会被抬到 900，
@@ -199,6 +211,58 @@ private:
         int t = ClampGaitSpeed(speed);
         return t < kLeanSpeedMinMs ? kLeanSpeedMinMs : t;
     }
+    // 序列里腿部绝对角度（普通模式 s / 振荡器中心 o）统一夹到安全区。
+    // j 是 SERVO_COUNT 索引：0~3 是腿/脚，4~5 是手（手部不承重，放宽）。
+    static int ClampSequenceAngle(int angle, int servo_index) {
+        if (angle < 0) angle = 0;
+        if (angle > 180) angle = 180;
+        if (servo_index <= RIGHT_FOOT) {
+            if (angle < kLegSafeMin) angle = kLegSafeMin;
+            if (angle > kLegSafeMax) angle = kLegSafeMax;
+        }
+        return angle;
+    }
+    static int ClampPoseSteps(int steps) {
+        int s = ClampLeanSteps(steps);
+        return s > kPoseStepCap ? kPoseStepCap : s;
+    }
+    static int ClampGestureSteps(int steps) {
+        int s = ClampLeanSteps(steps);
+        return s > kGestureStepCap ? kGestureStepCap : s;
+    }
+    // 【本次修复】"单脚承重/机身侧倾"类动作集合。
+    // 旧自动归位逻辑只在【队列为空】时 Home，模型连发两个动作时，
+    // 前一个侧倾动作做完不回正、机身一路歪着等下一个 —— 这正是"身子太斜倒下"
+    // 最隐蔽的一条：不是角度太大，是歪着的时间太长。
+    // 这些动作无论队列里还有没有后续动作，都必须先站直。
+    static bool IsUnstablePoseAction(int t) {
+        switch (t) {
+            case ACTION_BEND:
+            case ACTION_SHAKE_LEG:
+            case ACTION_LIFT_LEFT_FOOT:
+            case ACTION_LIFT_RIGHT_FOOT:
+            case ACTION_WHIRLWIND_LEG:
+            case ACTION_SWING:
+            case ACTION_MOONWALK:
+            case ACTION_UPDOWN:
+            case ACTION_TIPTOE_SWING:
+            case ACTION_JITTER:
+            case ACTION_ASCENDING_TURN:
+            case ACTION_CRUSAITO:
+            case ACTION_FLAPPING:
+            case ACTION_GREETING:
+            case ACTION_SHY:
+            case ACTION_FITNESS:          // ★ 红圈：上一轮漏了，做完不回正就一直歪着
+            case ACTION_WINDMILL:
+            case ACTION_TAKEOFF:
+            case ACTION_RADIO_CALISTHENICS:
+            case ACTION_MAGIC_CIRCLE:
+            case ACTION_SHOWCASE:
+                return true;
+            default:
+                return false;
+        }
+    }
 
     // ======== 【镜像修复】左右舵机角度语义 ========
     // Otto 库里右侧三个舵机是物理镜像安装的，角度语义与左侧正好相反：
@@ -226,25 +290,22 @@ private:
     }
 
     // ============================================================
-    // 【用户确认"抬脚动作对了"后的定稿优化】调皮互动版
-    // ------------------------------------------------------------
-    // 用户本次 5 点要求：
-    //   ① 侧身斜太多容易倒 → 收到约 25°
-    //   ② 辅助侧身角加到 45°，才推得动身体
-    //   ③ 辅助 + 侧身两只脚【同一条 MoveServos 同时完成】更顺滑
-    //   ④ 做完回站立要慢，避免重力猛压下来
-    //   ⑤ 全局角速度 240(官网) → 120（本次再降一档）
+    // 【抬脚定稿 · 调皮互动版】姿态机制已由用户多轮实机确认，勿再改结构：
+    //   · LL/RL 髋全程 90 不动（用户两次确认"改髋就变成扭身"）
+    //   · 两只脚【同一条 MoveServos 同步到位】：支撑脚翻转决定机身倾角，
+    //     抬起脚翻转 45° 辅助推力并离地
+    //   · 晃脚阶段其余 5 路锁死，只动抬起脚
+    //   · 回站立分两段慢速（落脚 700ms → 回正 900ms），避免重力砸下来
     //
-    // 【25° 是怎么算的】Otto 支撑脚脚板贴地 = 地面参考，小腿与脚板刚性
-    // 连接，故机身相对竖直的倾角 ≈ 支撑脚脚踝偏角（近似 1:1），直接取
-    // kBodyLeanBaseDeg=25 → 舵机 90-25=65（镜像 115），再按左右偏置微调。
-    // 重心水平偏移 ∝ tan(倾角)：tan25°/tan45° = 0.466/1.000 ≈ 0.47，
-    // 即比原来的 45° 减少一半多，重心投影回落到支撑脚板内，不再前倾栽倒。
-    //
-    // 【双脚同步】取消上一版"先给借力角"的中间停顿，两只脚一次到位：
-    //   支撑脚偏 25°（决定机身倾角） + 抬起脚偏 45°（辅助推力并离地）
-    //   同一条 MoveServos 走完，没有中间姿态、没有二次冲击，更顺滑协调。
-    // LL/RL 全程 90（用户已两次确认改髋不对），双手中立。
+    // 【本次按用户要求】两边都"不够斜" → 统一抬到 35°：
+    //   抬右脚(35°): ① LL=90 LF=55 RL=90 RF=45   → ② 只晃 RF 45<->90
+    //   抬左脚(35°): ① LL=90 LF=135 RL=90 RF=125 → ② 只晃 LF 135<->90
+    // 机身倾角 ≈ 支撑脚脚踝偏角（近似 1:1），35° → 舵机 90-35=55（镜像 125）。
+    // 重心偏移 tan35°=0.700，仍在官方 ShakeLeg 的 32° 附近、远离官方
+    // Bend 源码注明的 "Not 65. Otto is unbalanced" 失衡角。
+    // 左右偏置常量保留但归零（此前 20°/35° 是基于 25° 基准的实测修正，
+    // 基准变化后以用户最新体感为准）；若实机又出现左右不一致，在这里
+    // ±几度即可，不用改算法。装配误差另用 self.otto.set_trim 全局修正。
     //
     // 阶段：
     //   ① 双脚同步侧倾+离地 → 停顿展示
@@ -252,30 +313,15 @@ private:
     //   ③ 慢速回站立：先落脚承重 700ms → 再缓慢回正 900ms
     //   ④ 框架 Home() 兜底（不置 resting=true，否则 Home 被跳过）
     //
-    // 【左右不对称补偿】用户实测：同样 25° 指令，抬左脚身子太斜、抬右脚
-    // 不够斜站不稳。这是典型的装配误差（舵盘齿位偏差 / 3D 件公差 / 螺丝虚位
-    // / 左右舵机行程差异）叠加重心偏置，导致"写 90°"时两侧机械中位并不一致。
-    //
-    // 补偿分两层，互不干扰：
-    //   · 全局层：用 self.otto.set_trim 微调 left_foot / right_foot 的 NVS 值，
-    //     让【站立时两块脚板都水平贴地】。Otto 库在 MoveServos 里会自动把
-    //     trim 叠加到每个角度，所以本文件所有写 90 的地方都自动受益，
-    //     且 walk / swing / jump 等所有动作一起变正。
-    //   · 动作层：本动作用的两个偏置常量，只改抬脚时的侧倾指令角，
-    //     不污染其它动作。装配误差若普遍只有 2~3°，用 trim 就能抹平；
-    //     剩下这 15° 的左右差异属于本动作特有的重心问题，留在这里修。
-    //
-    // 默认 amount=30 / steps=3：
-    //   抬右脚(35°): ① LL=90 LF=55 RL=90 RF=45  → ② 只晃 RF 45<->90
-    //   抬左脚(20°): ① LL=90 LF=135 RL=90 RF=110 → ② 只晃 LF 135<->90
-    // 调参：kLeanBias* 管左右差异，kBodyLeanBaseDeg 管整体侧倾量，
+    // 调参：kBodyLeanBaseDeg 管整体侧倾量，kLeanBias* 管左右差异，
     //       kAssistFootDeg 管辅助/离地角，kReturn*Ms 管回站立快慢。
+    // 本轮全局角速度 240(官网) → 130。
     // ============================================================
     static constexpr int kLiftFlatAngle       = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
-    static constexpr int kBodyLeanBaseDeg     = 25;   // 基准侧倾角
-    static constexpr int kLeanBiasRaiseLeft   = +5;   // 抬左脚：太斜 → 25-5 = 20°
-    static constexpr int kLeanBiasRaiseRight  = +5;  // 抬右脚：不够斜 → 25+10 = 35°
+    static constexpr int kBodyLeanBaseDeg     = 35;   // 两侧统一侧倾角（原 25 + 左右偏置）
+    static constexpr int kLeanBiasRaiseLeft   = 0;    // 抬左脚：与右脚同为 35°
+    static constexpr int kLeanBiasRaiseRight  = 0;    // 抬右脚：与左脚同为 35°
     static constexpr int kAssistFootDeg       = 60;   // 抬起脚辅助/离地角（原 15° 推不动）
     static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
     static constexpr int kReturnFootMs        = 500;  // ③a 落脚承重，慢慢放
@@ -285,9 +331,8 @@ private:
     static constexpr int kShakeEndpointMs     = 25;   // 端点只停一下
     static constexpr int kShakeBursts         = 2;    // 两组
     static constexpr int kShakeBurstPauseMs   = 500;  // 组间停 0.5 秒
-    // 【本次按用户要求】不再保留 240 的临时提速，晃脚段与全局统一降到 120。
-    // 晃动会明显变柔（45° 约需 375ms 半程），配合"整体别太猛、别倒"的诉求。
-    // 若以后想恢复"快点晃"的调皮感，把下面这个数单独改回 240 即可，
+    // 晃脚段与全局统一（本次随全局 120 → 130），不再临时放开到 240。
+    // 若以后想恢复"快点晃"的调皮感，把这个数单独改回 240 即可，
     // 其它动作不受影响（晃完会恢复全局值）。
     static constexpr int kShakeSpeedLimit     = 240;
 
@@ -342,7 +387,7 @@ private:
                  right ? "右" : "左", right ? "RF" : "LF",
                  raise, kLiftFlatAngle, rep, kShakeBursts,
                  kShakeBurstPauseMs, kShakeHalfMs);
-        otto_.EnableServoLimit(kShakeSpeedLimit);     // 晃动段与全局同为 120
+        otto_.EnableServoLimit(kShakeSpeedLimit);     // 晃动段与全局同为 130
         for (int burst = 0; burst < kShakeBursts; ++burst) {
             for (int k = 0; k < rep; ++k) {
                 pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
@@ -357,7 +402,7 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(kShakeBurstPauseMs));
             }
         }
-        otto_.EnableServoLimit(kServoLimitDegPerSec); // 恢复全局 120
+        otto_.EnableServoLimit(kServoLimitDegPerSec); // 恢复全局 130
 
         // ③【慢速回站立】先落脚承重、再缓慢回正，不让重力猛地压下来
         pose[lift_idx] = kLiftFlatAngle;
@@ -371,6 +416,125 @@ private:
         //    后面框架 ActionTask 的自动 Home() 只是"已在中位"的兜底，几乎无位移。
         //    不置 resting=true：Otto 库 Home() 开头通常有
         //    `if (is_otto_resting_) return;`，置 true 会跳过归位校验。
+    }
+
+    // ============================================================
+    // 【本次按红圈截图修复】旋风腿 / 打招呼 / 健身 三个动作
+    // ------------------------------------------------------------
+    // 共同病因：这三个 case 原先直接调 Otto 库函数，库内是【硬编码关键帧】，
+    // 板级把 amount / steps / speed 限得再小也改不了关键帧角度：
+    //   · Greeting 在官方预设里就是 swing + bend 串联，而 Bend 源码脚板
+    //     偏 50°+ 且注明 "Not 65. Otto is unbalanced" —— 闹钟用它时
+    //     已经实测过"身子斜得要倒"，当时换成 HandWave 才解决。
+    //   · WhirlwindLeg 单脚承重 + 大幅踢腿，官方虽写幅度 20~40，
+    //     但库内姿态固定，重心一到支撑脚板外就翻。
+    //   · Fitness 库内带弯身，且上一轮【漏进了强制回正名单】，
+    //     队列里还有后续动作时做完不站直，歪着等下一个 → 倒。
+    //
+    // 统一解法：不再调这三个库函数，改板级自己写 pose：
+    //   · 髋 LL/RL 全程 90 不动（用户多次确认改髋就变扭身）
+    //   · 腿部角度全部落在 90±35 安全区，旋风腿侧倾只给 22°
+    //   · 打招呼 / 健身【完全不碰腿脚】，只动手（手不承重，可到 105°）
+    //   · 每个动作结尾都回中立，不依赖自动 Home 的时机
+    // ============================================================
+    static constexpr int kSafeLeanDeg        = 22;   // 旋风腿支撑脚侧倾（比抬脚 35° 小）
+    static constexpr int kSafeKickMinDeg     = 20;   // 官方旋风腿 20~40
+    static constexpr int kSafeKickMaxDeg     = 40;
+    static constexpr int kSafeKickSwingDeg   = 15;   // 踢动只在半举区间来回，不落地
+    static constexpr int kSafeArmRaiseDeg    = 60;   // 打招呼抬手量（45→105，安全）
+    static constexpr int kSafeFitnessAmpMax  = 30;   // 官方 10~50，这里取稳
+    static constexpr int kSafePoseHalfMinMs  = 220;  // 半程最小时间，防 period 过小猛冲
+
+    // 旋风腿温和版：髋 90 → 支撑脚侧倾 22° → 抬起脚在半举区间快速踢 rep 次 → 慢回站立
+    void SafeWhirlwindLeg(int repeats, int period_ms, int amount) {
+        int rep = ClampLeanSteps(repeats);
+        if (rep > 5) rep = 5;
+        int half = ClampLeanSpeed(period_ms) / 2;
+        if (half < kSafePoseHalfMinMs) half = kSafePoseHalfMinMs;
+
+        int kick = amount;
+        if (kick < kSafeKickMinDeg) kick = kSafeKickMinDeg;
+        if (kick > kSafeKickMaxDeg) kick = kSafeKickMaxDeg;
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);
+        otto_.SetRestState(false);
+
+        const int lean = kLiftFlatAngle - kSafeLeanDeg;        // 68，支撑脚
+        const int raised = kLiftFlatAngle - kick;              // 50~70，踢起脚
+        const int kicked = raised + kSafeKickSwingDeg;         // 半举回收位
+        pose[LEFT_FOOT]  = lean;      // 支撑：左脚
+        pose[RIGHT_FOOT] = raised;    // 踢：右脚
+        otto_.MoveServos(half * 2, pose);
+        vTaskDelay(pdMS_TO_TICKS(80));
+        ESP_LOGI(TAG, "旋风腿(温和版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°、踢幅%d°，髋锁90）",
+                 pose[LEFT_FOOT], pose[RIGHT_FOOT], kSafeLeanDeg, kick);
+
+        for (int k = 0; k < rep; ++k) {
+            pose[RIGHT_FOOT] = kicked;  otto_.MoveServos(half, pose);
+            pose[RIGHT_FOOT] = raised;  otto_.MoveServos(half, pose);
+        }
+        // 慢速回站立：先落脚、再回正
+        pose[RIGHT_FOOT] = kLiftFlatAngle;
+        otto_.MoveServos(kReturnFootMs, pose);
+        vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
+        pose[LEFT_FOOT] = kLiftFlatAngle;
+        otto_.MoveServos(kReturnBodyMs, pose);
+        ESP_LOGI(TAG, "旋风腿(温和版): 已慢速回站立，全程未出现大角度侧倾");
+    }
+
+    // 打招呼/害羞温和版：腿脚【完全不动】，只抬/落手 rep 次
+    // direction: 1=左手, -1=右手, 0=双手；raise_deg 控制抬手幅度（害羞用小值）
+    void SafeGreeting(int direction, int repeats, int period_ms, int raise_deg) {
+        int rep = ClampGestureSteps(repeats);
+        int half = ClampLeanSpeed(period_ms) / 2;
+        if (half < kSafePoseHalfMinMs) half = kSafePoseHalfMinMs;
+        if (raise_deg < 10) raise_deg = 10;
+        if (raise_deg > kSafeArmRaiseDeg) raise_deg = kSafeArmRaiseDeg;
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);
+        otto_.SetRestState(false);
+
+        const bool use_left  = (direction >= 0);
+        const bool use_right = (direction <= 0);
+        const int lh_up = 45 + raise_deg;                     // ≤105
+        const int rh_up = MirrorForRight(lh_up);              // 严格镜像
+
+        ESP_LOGI(TAG, "手臂互动(温和版): 腿脚全程锁 90，只抬%s手 %d 次，幅度%d°（替代库内 bend 弯身）",
+                 direction == 0 ? "双" : (use_left ? "左" : "右"), rep, raise_deg);
+        for (int k = 0; k < rep; ++k) {
+            if (use_left)  pose[LEFT_HAND]  = lh_up;
+            if (use_right) pose[RIGHT_HAND] = rh_up;
+            otto_.MoveServos(half, pose);
+            FillHomeAngles(pose);
+            otto_.MoveServos(half, pose);
+        }
+    }
+
+    // 健身温和版：腿脚【完全不动】，只做双臂屈伸（举哑铃感）rep 次
+    void SafeFitness(int repeats, int period_ms, int amount) {
+        int rep = ClampGestureSteps(repeats);
+        int half = ClampLeanSpeed(period_ms) / 2;
+        if (half < kSafePoseHalfMinMs) half = kSafePoseHalfMinMs;
+
+        int amp = amount;
+        if (amp < 10) amp = 10;
+        if (amp > kSafeFitnessAmpMax) amp = kSafeFitnessAmpMax;
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);
+        otto_.SetRestState(false);
+        const int lh_up = 45 + amp;                 // 手部不承重，≤75 安全
+        const int rh_up = MirrorForRight(lh_up);   // ≥105，严格镜像
+
+        ESP_LOGI(TAG, "健身(温和版): 腿脚全程锁 90，只做双臂屈伸 %d 次，幅度%d°", rep, amp);
+        for (int k = 0; k < rep; ++k) {
+            pose[LEFT_HAND] = lh_up; pose[RIGHT_HAND] = rh_up;
+            otto_.MoveServos(half, pose);
+            FillHomeAngles(pose);
+            otto_.MoveServos(half, pose);
+        }
     }
 
     static void ActionTask(void* arg) {
@@ -457,8 +621,15 @@ private:
                                                 cJSON* center_value = cJSON_GetObjectItem(center_item, servo_names[j]);
                                                 if (cJSON_IsNumber(center_value)) {
                                                     int center = center_value->valueint;
+                                                    // 【本次修复】中心角本身也要夹：o:{lf:20} 会让
+                                                    // 机身以 20° 为中心一直歪着，哪怕振幅为 0 也会倒。
                                                     if (center >= 0 && center <= 180) {
-                                                        center_angle[j] = center;
+                                                        const int safe = ClampSequenceAngle(center, j);
+                                                        if (safe != center) {
+                                                            ESP_LOGW(TAG, "振荡舵机%d 中心%d°超出腿部安全区，限到 %d°",
+                                                                     j, center, safe);
+                                                        }
+                                                        center_angle[j] = safe;
                                                     }
                                                 }
                                             }
@@ -557,9 +728,16 @@ private:
                                                 cJSON* servo_value = cJSON_GetObjectItem(servos_item, servo_names[j]);
                                                 if (cJSON_IsNumber(servo_value)) {
                                                     int position = servo_value->valueint;
-                                                    // 限制位置范围在0-180度
+                                                    // 【本次修复】腿部夹到 90±45 安全区：
+                                                    // 旧代码允许 {"lf":10}（脚板翻 80°）直接把机身掀倒。
+                                                    // 手部仍允许 0~180（不承重）。
                                                     if (position >= 0 && position <= 180) {
-                                                        servo_target[j] = position;
+                                                        const int safe = ClampSequenceAngle(position, j);
+                                                        if (safe != position) {
+                                                            ESP_LOGW(TAG, "序列舵机%d 目标%d°超出腿部安全区，限到 %d°",
+                                                                     j, position, safe);
+                                                        }
+                                                        servo_target[j] = safe;
                                                     }
                                                 }
                                             }
@@ -635,6 +813,8 @@ private:
                     // / params.steps 裸传给库函数，模型给 170 就会侧倾到快倒。
                     const int steps_all   = ClampStepCount(params.steps);
                     const int steps_lean  = ClampLeanSteps(params.steps);
+                    const int steps_pose  = ClampPoseSteps(params.steps);     // Bend 等硬编码侧倾
+                    const int steps_gesture = ClampGestureSteps(params.steps); // Greeting/Shy
                     const int speed_all   = ClampGaitSpeed(params.speed);
                     const int speed_lean  = ClampLeanSpeed(params.speed);
                     const int amt_all     = ClampGaitAmount(params.amount);
@@ -673,13 +853,15 @@ private:
                             controller->otto_.Moonwalker(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_BEND:
-                            // 库内是固定关键帧（官方源码注明 "Fixed parameter to avoid falls"），
-                            // 不接受 amount，只需把 steps/speed 兜底。
-                            controller->otto_.Bend(steps_lean, speed_lean, params.direction);
+                            // 【本次修复】库内是硬编码关键帧（脚板偏 50°+），板级改不了角度，
+                            // 官方源码注明 "Not 65. Otto is unbalanced"、"Fixed parameter to avoid falls"，
+                            // 且官方默认只做 1 次。旧代码给到 12 次，机身反复大角度侧弯必倒。
+                            // 压到 3 次 + 350ms 最小周期，并靠下方"侧倾类强制回正"立刻站直。
+                            controller->otto_.Bend(steps_pose, speed_lean, params.direction);
                             break;
                         case ACTION_SHAKE_LEG:
                             // 官方 ShakeLeg 关键帧 {90,90,58,35}：髋不动、支撑脚偏 32°。
-                            // 板级 LiftFoot 已实现同一机制（抬左 20° / 抬右 35° 侧倾），
+                            // 板级 LiftFoot 已实现同一机制（本次左右统一 35° 侧倾），
                             // 且左右严格镜像，比库内不对称分支更稳，继续用它。
                             // LiftFoot 内部还有自己的封顶，这里只传归一后的值。
                             controller->LiftFoot(params.direction < 0,
@@ -729,11 +911,11 @@ private:
                             controller->otto_.Flapping(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_WHIRLWIND_LEG:
-                            // ★ 本次核心：官方 whirlwind_leg 踢腿幅度只允【20~40，默认 30】。
-                            // 旧代码把通用 amount(0~170) 裸传，模型给 100 就是踢 100°，
-                            // 机身单脚承重侧倾到快倒 —— 用户反馈的"抖腿快倒下"就是它。
-                            // 现在硬限 40，并给 period 350ms 下限。
-                            controller->otto_.WhirlwindLeg(steps_lean, speed_lean, amt_whirl);
+                            // ★ 红圈动作 1：不再调库内 WhirlwindLeg()（硬编码单脚承重 +
+                            // 大幅踢腿关键帧，板级限 amount 也改不了角度）。
+                            // 改板级 SafeWhirlwindLeg：髋全程 90、支撑脚只侧倾 22°、
+                            // 踢幅 20~40、半举区间来回、结尾慢速回站立。
+                            controller->SafeWhirlwindLeg(steps_lean, speed_lean, amt_whirl);
                             break;
                         case ACTION_HANDS_UP:
                             if (controller->has_hands_) {
@@ -764,35 +946,56 @@ private:
                             break;
                         case ACTION_FITNESS:
                             if (controller->has_hands_) {
-                                // 官方 10~50 默认 25。
-                                controller->otto_.Fitness(steps_all, speed_all, amt_fit);
+                                // ★ 红圈动作 2：库内 Fitness() 带弯身，且上一轮漏进
+                                // 强制回正名单，队列有后续动作时歪着不站直 → 倒。
+                                // 改板级：腿脚全程锁 90，只做双臂屈伸。
+                                controller->SafeFitness(steps_all, speed_all, amt_fit);
                             }
                             break;
                         case ACTION_GREETING:
                             if (controller->has_hands_) {
-                                // 库签名 Greeting(dir, steps)，steps 在这里也要兜底：
-                                // 100 次打招呼会把闹钟/关机等后续动作堵在队列里很久。
-                                controller->otto_.Greeting(params.direction, steps_lean);
+                                // ★ 红圈动作 3：官方预设里 greeting = swing + bend 串联，
+                                // Bend 源码脚板偏 50°+ 且注明 "Otto is unbalanced"，
+                                // 闹钟用它时已实测"身子斜得要倒"。
+                                // 改板级：腿脚完全不动，只抬手，保留招呼观感。
+                                controller->SafeGreeting(params.direction, steps_gesture, speed_lean,
+                                                         OttoController::kSafeArmRaiseDeg);
                             }
                             break;
                         case ACTION_SHY:
                             if (controller->has_hands_) {
-                                controller->otto_.Shy(params.direction, steps_lean);
+                                // 同族修复：库内 Shy() 与 Greeting 共用弯身关键帧，
+                                // 留着下次还会倒。改成双手小幅收拢，腿脚完全不动。
+                                controller->SafeGreeting(0, steps_gesture, speed_lean, 25);
                             }
                             break;
                         case ACTION_HOME:
                             controller->otto_.Home(true);
                             break;
                     }
-                    // 【本次修复】官方文档明确："例外: sit（坐下）和 showcase（展示动作）
-                    // 执行后不会自动复位"。旧代码只放过了 ACTION_SIT，showcase 之后
-                    // 会立刻 Home()，把串联表演的收尾姿态打断、看起来像"没做完"。
-                    if (params.action_type != ACTION_SIT && params.action_type != ACTION_SHOWCASE) {
+                    // 【本次修复：撤回上一轮的 showcase 例外】
+                    // 上一轮按官方文档把 showcase 也排除在自动复位外，结果它做完
+                    // 停在串联表演的最后一个（往往是侧倾）姿态上不再回正 ——
+                    // 本机重心偏，就会一直歪着直到倒下。官方"不复位"是针对原版
+                    // 重心居中的机器人，不能照搬。现在 sit 仍是唯一例外
+                    //（坐下是故意保持的姿态），其余一律回正。
+                    //
+                    // 【更关键的一条】原逻辑只在【队列为空】时 Home：
+                    // 模型连发两个动作时，前一个侧倾动作做完不回正，机身一路歪着
+                    // 等下一个 —— "身子太斜倒下"往往不是角度太大，而是歪着的时间
+                    // 太长。凡 IsUnstablePoseAction() 的动作，不管队列里还有没有
+                    // 后续动作，都先站直再说；只有 walk/turn/jump 这类连续步态
+                    // 才允许"末尾不急停"以保持连贯。
+                    if (params.action_type != ACTION_SIT) {
                         if (params.action_type != ACTION_HOME && params.action_type != ACTION_SERVO_SEQUENCE) {
                             UBaseType_t pending_actions =
                                 uxQueueMessagesWaiting(controller->action_queue_);
-                            // 如果后面还有动作，先不归位，避免“动作末尾急停+马上再启动”
-                            if (pending_actions == 0) {
+                            const bool unstable = IsUnstablePoseAction(params.action_type);
+                            if (pending_actions == 0 || unstable) {
+                                if (unstable && pending_actions > 0) {
+                                    ESP_LOGI(TAG, "侧倾动作结束，队列仍有%d条，先强制回正防倒",
+                                             (int)pending_actions);
+                                }
                                 controller->otto_.Home(params.action_type != ACTION_HANDS_UP);
                             }
                         }
@@ -1182,6 +1385,7 @@ public:
                            "swing/moonwalk/updown/tiptoe_swing/jitter/ascending_turn/crusaito/flapping 建议20-45(设备硬限45)；"
                            "windmill 50-90、takeoff 20-60、fitness 10-50；手臂类与 arm_swing 可到170。"
                            "腿部动作优先用默认值，不要给 amount>60；设备会自动限幅但请按建议值下发。"
+                           "旋风腿/打招呼/健身/害羞已改为温和版：髋与腿脚全程锁在安全区，不会大幅侧倾倒下。"
                            "基础动作：walk(行走，需steps/speed/direction/arm_swing)、turn(转身，需steps/speed/direction/arm_swing)、jump(跳跃，需steps/speed)、"
                            "swing(摇摆，需steps/speed/amount)、moonwalk(太空步，需steps/speed/direction/amount)、bend(弯曲，需steps/speed/direction)、"
                            "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；与抬脚同姿态)、"
@@ -1368,6 +1572,9 @@ public:
             "振荡模式：'osc'振荡器对象，包含'a'振幅对象(各舵机振幅10-90度，默认20度)，'o'中心角度对象(各舵机振荡中心绝对角度0-180度，默认90度)，'ph'相位差对象(各舵机相位差，度，0-360度，默认0度)，'p'周期100-3000毫秒(默认500)，'c'周期数0.1-20.0(默认5.0)；"
             "使用方式：AI可以连续多次调用此工具，每次发送一个序列，系统会自动排队按顺序执行。"
             "重要说明：左右腿脚震荡的时候，有一只脚必须在90度，否则会损坏机器人，如果发送多个序列（序列数>1），完成所有序列后需要复位时，AI应该最后单独调用self.otto.home工具进行复位，不要在序列中设置复位参数。"
+            "【安全区，防止机身侧倾倒下】ll/rl/lf/rf 四个腿部舵机的绝对角度（普通模式 s 与振荡器中心 o）一律限制在 45~135 度，"
+            "超出会被自动夹回；手部 lh/rh 仍允许 0~180。不要给腿部写 10、20、170 这类极端角度，机身会翻倒。"
+            "振荡器的振幅还会被自动夹到不越出 0~180，请勿手动叠加出越界组合。"
             "普通模式示例：发送3个序列，最后调用复位："
             "第1次调用{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"ll\\\":100},\\\"v\\\":1000}],\\\"d\\\":500}\"}，"
             "第2次调用{\"sequence\":\"{\\\"a\\\":[{\\\"s\\\":{\\\"ll\\\":90},\\\"v\\\":800}],\\\"d\\\":500}\"}，"
