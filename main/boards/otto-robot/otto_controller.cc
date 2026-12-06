@@ -167,7 +167,8 @@ private:
         ACTION_SERVO_SEQUENCE = 18,  // 舵机序列（自编程）
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
         ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（双脚同步 LF=135 RF=115，只晃 LF，慢速回站立）
-        ACTION_LIFT_RIGHT_FOOT = 30  // 抬右脚（双脚同步 LF=65 RF=45，只晃 RF，慢速回站立）
+        ACTION_LIFT_RIGHT_FOOT = 30, // 抬右脚（双脚同步 LF=65 RF=45，只晃 RF，慢速回站立）
+        ACTION_APPLY_TRIM = 31       // 校准页专用：按新 trim 重新定位中位（不是"动作"）
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -535,6 +536,33 @@ private:
             FillHomeAngles(pose);
             otto_.MoveServos(half, pose);
         }
+    }
+
+    // ============================================================
+    // 【本次修复：校准页"不可以调了"的第 2 个真因】
+    // ------------------------------------------------------------
+    // Otto 库的 Home() 开头有 `if (is_otto_resting_) return;`（我们自己在
+    // LiftFoot 里就显式 SetRestState(false) 绕开过它）。上一次把 set_trim
+    // 的反馈从「跳一下」改成「入队 ACTION_HOME → otto_.Home(true)」后：
+    //   · 只要上一次 Home() 把 resting 置了 true，这次 Home 直接 return，
+    //     舵机一个脉冲都不发 → SetTrims 存了 NVS，但姿态永远不更新；
+    //   · 叠加 QueueAction 的 is_asleep_ 闸门，待机/黑屏态下连入队都被拒。
+    // 结果就是截图里"6 个滑块都是 0、点 +/- 没反应、保存也不生效"。
+    //
+    // 正解：校准不调 Home()，直接按新 trim 把 6 路写到中立角度。
+    // SetTrims() 已经在调用前设好，MoveServos() 会自动把 trim 叠加上去，
+    // 所以这一步就是"实时应用"本身：脚板缓慢移到新中位，不跳、不晃、不侧倾。
+    // ============================================================
+    void ApplyTrimPose(int speed_ms) {
+        int t = ClampGaitSpeed(speed_ms);
+        if (t < 300) t = 300;          // 太慢看不出变化，太快又晃
+        if (t > 1200) t = 1200;
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);          // LL/RL/LF/RF=90，手 45/135
+        otto_.SetRestState(false);     // ★ 关键：不让任何 resting 早退挡住
+        otto_.MoveServos(t, pose);     // trim 由库在此叠加，姿态立即可见
+        ESP_LOGI(TAG, "校准实时应用: 6路按新trim重新定位中位（%dms，不跳跃、不侧倾）", t);
     }
 
     static void ActionTask(void* arg) {
@@ -970,7 +998,15 @@ private:
                             }
                             break;
                         case ACTION_HOME:
+                            // 库 Home() 开头有 if(is_otto_resting_) return；上一次
+                            // 归位结束后 resting=true，会让后续 stop / 复位指令静默失效。
+                            controller->otto_.SetRestState(false);
                             controller->otto_.Home(true);
+                            break;
+                        case ACTION_APPLY_TRIM:
+                            // 校准页专用：不进"表演动作"语义，直接按新 trim 定位中位。
+                            // 已豁免 is_asleep_ 闸门，关机/待机态下也能调。
+                            controller->ApplyTrimPose(speed_all);
                             break;
                     }
                     // 【本次修复：撤回上一轮的 showcase 例外】
@@ -987,7 +1023,11 @@ private:
                     // 后续动作，都先站直再说；只有 walk/turn/jump 这类连续步态
                     // 才允许"末尾不急停"以保持连贯。
                     if (params.action_type != ACTION_SIT) {
-                        if (params.action_type != ACTION_HOME && params.action_type != ACTION_SERVO_SEQUENCE) {
+                        // APPLY_TRIM 本身已经把 6 路写到中位，不需要再 Home 一次
+                        //（Home 还可能被 resting 早退，多打一条无意义日志）。
+                        if (params.action_type != ACTION_HOME &&
+                            params.action_type != ACTION_SERVO_SEQUENCE &&
+                            params.action_type != ACTION_APPLY_TRIM) {
                             UBaseType_t pending_actions =
                                 uxQueueMessagesWaiting(controller->action_queue_);
                             const bool unstable = IsUnstablePoseAction(params.action_type);
@@ -1062,7 +1102,13 @@ private:
         // 原来 is_asleep_ 只是个标志、没人检查：关机后模型若再下一条动作，
         // 舵机照样会转，用户看到的就是"说关机了机器人还在动"。
         // 唤醒路径（Wakeup / 闹钟恢复）会先把 is_asleep_ 清掉，动作自然恢复。
-        if (is_asleep_) {
+        //
+        // 【本次修复】ACTION_APPLY_TRIM 是「校准协议」页的配置操作，不是表演动作：
+        // SetTrims() 只改库内变量/NVS，必须让舵机按新 trim 重新定位一次，
+        // 页面写的"调整将实时应用"才成立。之前它走 ACTION_HOME，被这条闸门
+        // 挡掉 → 用户看到滑块能拖、值也存了，但机器人纹丝不动，就是"调不了"。
+        // 校准必须豁免，否则关机/待机态下校准页完全失效。
+        if (is_asleep_ && action_type != ACTION_APPLY_TRIM) {
             ESP_LOGW(TAG, "软关机中，忽略动作 %d（喊“卡卡”唤醒后再下发）", action_type);
             return;
         }
@@ -1691,22 +1737,23 @@ public:
 
                 otto_.SetTrims(left_leg, right_leg, left_foot, right_foot, left_hand, right_hand);
 
-                // 【本次修复：校准页每调一下就跳一下】
-                // 原来这里固定入队一次原地跳跃。小程序的
-                // 「校准」页 6 个滑块共用同一个 self.otto.set_trim 工具，所以不管
-                // 动左腿还是右手，都会走同一句 → 存值后跳一次。本意是给个反馈，
-                // 实际反而坏事：跳跃把脚板震离地面，看不准"站立中位"是否水平；
-                // 连点几下还会在队列里攒一堆跳跃，叠加 300ms 回血越调越乱。
-                //
-                // 改成"清掉残留动作 + 只入队一次慢速 HOME 归位"：
-                //   · SetTrims() 只改库内变量和 NVS，不会自己移动舵机，必须让
-                //     Home() 按新 trim 重新定位，页面写的"实时应用"才真看得见；
-                //   · Home 受全局角速度限速约束，会缓慢移到新中位，正好边移边看；
-                //   · 不跳、不晃、不侧倾，脚板始终贴地，校准才准；
-                //   · 走队列而非同步直调 otto_.Home()，避免和 ActionTask 抢舵机、
-                //     也避免阻塞 MCP 调用线程（小程序不会超时）。
+                // 【本次修复：校准页"不可以调了"】
+                // 演变过程（三个坑叠在一起）：
+                //   ① 最早：入队 ACTION_JUMP 跳一下做反馈 → 脚板震离地面，看不准中位；
+                //      连点几下还在队列里攒跳跃，越调越乱。
+                //   ② 上一版：改成入队 ACTION_HOME → otto_.Home(true)。
+                //      但库 Home() 开头有 if(is_otto_resting_) return，上一次归位
+                //      把 resting 置 true 后这次直接静默返回；再叠加 QueueAction
+                //      的 is_asleep_ 闸门（软关机/待机态拒绝一切动作），
+                //      结果就是"值存进 NVS 了，舵机却一动不动" → 截图里调不了。
+                //   ③ 现在：入队 ACTION_APPLY_TRIM，走 ApplyTrimPose()：
+                //      · 豁免 is_asleep_ 闸门（校准是配置，不是表演动作）
+                //      · 先 SetRestState(false) 绕开 Home 的 resting 早退
+                //      · 直接 MoveServos 写中位，SetTrims 已生效 → 实时可见
+                //      · 不跳、不晃、不侧倾，脚板始终贴地，校准才准
+                //      · 仍走队列，不与 ActionTask 抢舵机、不阻塞 MCP 线程
                 ClearActionQueue();
-                QueueAction(ACTION_HOME, 1, 1000, 1, 0);   // direction=1：连手部一起复位
+                QueueAction(ACTION_APPLY_TRIM, 1, 600, 1, 0);
 
                 return "舵机 " + servo_type + " 微调设置为 " + std::to_string(trim_value) +
                        " 度，已永久保存";
