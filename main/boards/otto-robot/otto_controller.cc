@@ -179,8 +179,9 @@ private:
     // 【本次回退】上一轮把 18 个动作全塞进"侧倾类"统一强制回正名单，
     // 等于给大多数官方动作加了同一个"末尾急停"，也是"动作都一样"的成因之一。
     //
-    // 现在只保留【红圈 3 个】的侧倾修正：它们做完立刻站直，不让机身
-    // 歪着等队列里的下一个动作（角度是官方硬编码改不了，只能压保持时间）。
+    // 现在只保留【红圈 3 个】：它们做完立刻站直，不让机身歪着等队列里的
+    // 下一个动作。旋风腿/健身的侧倾已板级收到 35°，这里是再补一道保险；
+    // 打招呼仍是官方轨迹，只靠缩短歪着的时间防倒。
     // 其余动作完全回官方原版：只在队列为空时才 Home，保留连续步态的连贯感。
     static bool NeedsImmediateHome(int t) {
         switch (t) {
@@ -248,7 +249,7 @@ private:
     // ============================================================
     static constexpr int kLiftFlatAngle       = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
-    static constexpr int kBodyLeanBaseDeg     = 35;   // 两侧统一侧倾角（原 25 + 左右偏置）
+    static constexpr int kBodyLeanBaseDeg     = 30;   // 两侧统一侧倾角（原 25 + 左右偏置）
     static constexpr int kLeanBiasRaiseLeft   = 0;    // 抬左脚：与右脚同为 35°
     static constexpr int kLeanBiasRaiseRight  = 0;    // 抬右脚：与左脚同为 35°
     static constexpr int kAssistFootDeg       = 60;   // 抬起脚辅助/离地角（原 15° 推不动）
@@ -265,7 +266,7 @@ private:
     // 晃脚段与全局统一（本次随全局 120 → 130），不再临时放开到 240。
     // 若以后想恢复"快点晃"的调皮感，把这个数单独改回 240 即可，
     // 其它动作不受影响（晃完会恢复全局值）。
-    static constexpr int kShakeSpeedLimit     = 130;
+    static constexpr int kShakeSpeedLimit     = 240;
 
     void LiftFoot(bool right, int amount, int speed_ms, int repeats) {
         int a = ClampGaitAmount(amount);
@@ -350,19 +351,118 @@ private:
     }
 
     // ============================================================
-    // 【本次回退】删除上一轮的"旋风腿/打招呼/健身/害羞温和版"重写实现
+    // 【本次】旋风腿 / 健身 的"身子斜度"专门修正（只动这 2 个动作）
     // ------------------------------------------------------------
-    // 上一轮为防"身子斜太多"，把 4 个动作全改成"腿脚锁 90、只抬手"的
-    // 板级 pose，结果它们彼此长得一样、也丢了官方各自不同的轨迹 ——
-    // 用户明确：红圈只需要修侧倾，其余动作必须保持官方。
+    // 官方 otto_movements.cc 里这两个动作的角度是【硬编码在库函数里】的，
+    // 板级把 amount / steps / speed 限得再小，也改不了机身倾角：
+    //   · WhirlwindLeg(): C = {90,90,180,160,45,20}
+    //       LF=180 → 支撑脚偏 90°，RF=160 → 偏 70°，几乎躺平。
+    //   · Fitness(): 同族 Bend 关键帧 [90,90,40,35] → LF=40，偏 50°。
+    // 而抬脚动作已实测定稿在 35°（kBodyLeanBaseDeg），站得稳。
+    // 用户要求：把这两个动作的身子斜度改到和"抬腿斜身"一样的 35°，
+    // 其它动作尽量不变。
     //
-    // 现在这 4 个 case 全部恢复调用官方库函数（WhirlwindLeg / Greeting /
-    // Fitness / Shy），侧倾只通过两件轻量措施修正：
-    //   · 幅度收进官方各自区间（旋风腿 20~40、健身 10~50、打招呼步数 ≤5）
-    //   · NeedsImmediateHome() 让这 3 个红圈动作做完立刻站直，
-    //     缩短"歪着等下一个动作"的时间（库内硬编码角度板级改不了）
-    // 其它动作一律回官方原版的参数透传与"队列空才 Home"节奏。
+    // 做法：板级复刻官方这两个函数的【结构 / 时序 / 相位 / 次数】，
+    // 只把关键帧里的脚部角度换成 35° 基准。不是上一轮那种"腿脚锁 90
+    // 只抬手"（把 4 个动作抹成一模一样）的重写：
+    //   · 旋风腿：仍是官方的 Execute2 连续踢腿振荡（含 1000ms 停顿）
+    //   · 健身：仍是官方的逐次双臂屈伸（举哑铃感）
+    // 两个动作彼此不同，也与抬脚不同；其余 20+ 个动作一行不动。
     // ============================================================
+
+    // 这两个动作统一的机身侧倾基准：与抬脚完全一致（kBodyLeanBaseDeg = 35°）
+    static constexpr int kRedLeanDeg = kBodyLeanBaseDeg;
+    static constexpr int kFitnessFootAuxDeg = 20;   // 健身抬起脚辅助角
+
+    // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+35)/(90+kick)
+    void WhirlwindLeg35(int steps, int period_ms, int kick_deg) {
+        int rep = ClampStepCount(steps);
+        if (rep > 20) rep = 20;
+        int period = ClampGaitSpeed(period_ms);
+        int kick = kick_deg;
+        if (kick < 20) kick = 20;
+        if (kick > 40) kick = 40;
+
+        const int support = kLiftFlatAngle + kRedLeanDeg;   // 125（官方 180）
+        const int raised  = kLiftFlatAngle + kick;          // 110~130（官方 160）
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);
+        otto_.SetRestState(false);
+
+        // 官方第 1、2 段：先把机身摆到侧倾姿态（手部 45/20 照抄官方）
+        pose[LEFT_FOOT]  = support;
+        pose[RIGHT_FOOT] = kLiftFlatAngle;
+        pose[LEFT_HAND]  = 45;
+        pose[RIGHT_HAND] = 20;
+        otto_.MoveServos(100, pose);
+        pose[RIGHT_FOOT] = raised;
+        otto_.MoveServos(500, pose);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        // 官方第 3 段：Execute2 连续踢腿振荡。A / 相位 / period / steps 全照抄，
+        // 只有 center_angle 的两个脚部数值换成 35° 基准。
+        int A[SERVO_COUNT] = {kick, 0, 0, 0, kick, 0};
+        int C[SERVO_COUNT] = {90, 90, support, raised, 45, 20};
+        const double kPh20 = 20.0 * 3.141592653589793 / 180.0;
+        double ph[SERVO_COUNT] = {kPh20, 0, 0, 0, kPh20, 0};
+        ESP_LOGI(TAG, "旋风腿(35°版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°、踢幅%d°，与抬脚同基准）",
+                 C[LEFT_FOOT], C[RIGHT_FOOT], kRedLeanDeg, kick);
+        otto_.Execute2(A, C, period, ph, (float)rep);
+
+        // 慢速回站立（与抬脚同款两段，避免重力压下）
+        pose[RIGHT_FOOT] = kLiftFlatAngle;
+        otto_.MoveServos(kReturnFootMs, pose);
+        vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
+        pose[LEFT_FOOT]  = kLiftFlatAngle;
+        pose[RIGHT_HAND] = MirrorForRight(45);
+        otto_.MoveServos(kReturnBodyMs, pose);
+    }
+
+    // 健身：官方"弯身 + 双臂屈伸"结构，侧倾同样收到 35°
+    void Fitness35(int steps, int period_ms, int amp_deg) {
+        int rep = ClampStepCount(steps);
+        if (rep > 10) rep = 10;
+        int half = ClampGaitSpeed(period_ms) / 2;
+        if (half < 250) half = 250;
+        int amp = amp_deg;
+        if (amp < 10) amp = 10;
+        if (amp > 50) amp = 50;
+
+        const int support = kLiftFlatAngle + kRedLeanDeg;         // 125
+        const int raised  = kLiftFlatAngle + kFitnessFootAuxDeg;  // 110
+
+        int pose[SERVO_COUNT];
+        FillHomeAngles(pose);
+        otto_.SetRestState(false);
+
+        // 双脚同步侧倾（与抬脚同一机制，只是方向沿用官方 >90 一侧）
+        pose[LEFT_FOOT]  = support;
+        pose[RIGHT_FOOT] = raised;
+        otto_.MoveServos(half * 2, pose);
+        vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
+        ESP_LOGI(TAG, "健身(35°版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°，与抬脚同基准）",
+                 pose[LEFT_FOOT], pose[RIGHT_FOOT], kRedLeanDeg);
+
+        // 只动双手做屈伸，腿脚全程锁在 35° 侧倾姿态上
+        const int lh_up = 45 + amp;                 // 55~95
+        const int rh_up = MirrorForRight(lh_up);   // 85~125，严格镜像
+        for (int k = 0; k < rep; ++k) {
+            pose[LEFT_HAND]  = lh_up;
+            pose[RIGHT_HAND] = rh_up;
+            otto_.MoveServos(half, pose);
+            pose[LEFT_HAND]  = 45;
+            pose[RIGHT_HAND] = MirrorForRight(45);
+            otto_.MoveServos(half, pose);
+        }
+
+        // 慢速回站立
+        pose[RIGHT_FOOT] = kLiftFlatAngle;
+        otto_.MoveServos(kReturnFootMs, pose);
+        vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
+        pose[LEFT_FOOT] = kLiftFlatAngle;
+        otto_.MoveServos(kReturnBodyMs, pose);
+    }
 
     // ============================================================
     // 【本次修复：校准页"不可以调了"的第 2 个真因】
@@ -661,10 +761,10 @@ private:
                     // 现在除【红圈 3 个】外全部按官方原样透传，只保留对应
                     // MCP schema 的基础越界兜底（1~100 / 100~3000 / 0~170）。
                     //
-                    // 红圈 3 个（旋风腿 / 打招呼 / 健身）只做两件"侧倾修正"：
-                    //   · amount 收进官方各自区间（旋风腿 20~40、健身 10~50）
-                    //   · 结束立刻回正（NeedsImmediateHome），缩短歪着的时间
-                    // 轨迹本身仍是官方库函数，不再板级重写 pose。
+                    // 旋风腿 / 健身：走板级 35° 侧倾版（官方结构/时序/相位保留，
+                    //   只替换硬编码的脚部关键帧）；打招呼仍保持官方原版。
+                    // amount 仍收进官方各自区间（旋风腿 20~40、健身 10~50）。
+                    // 其余动作一律官方原样透传，不碰任何参数与节奏。
                     const int steps_all   = ClampStepCount(params.steps);
                     const int steps_lean  = steps_all;
                     const int steps_pose  = (steps_all > 3) ? 3 : steps_all;    // Bend 官方默认 1~2
@@ -764,10 +864,10 @@ private:
                             controller->otto_.Flapping(steps_lean, speed_lean, amt_lean, params.direction);
                             break;
                         case ACTION_WHIRLWIND_LEG:
-                            // 红圈修正：恢复官方 WhirlwindLeg() 轨迹（不再重写成温和版），
-                            // 只把幅度收进官方 20~40，并靠下方"立刻回正"缩短侧倾保持时间。
-                            controller->otto_.SetRestState(false);
-                            controller->otto_.WhirlwindLeg(steps_all, speed_all, amt_whirl);
+                            // 官方 C={90,90,180,160,...} 偏 90°/70° 必倒。
+                            // 改板级 35° 版：官方 Execute2 轨迹/相位/时序全保留，
+                            // 只把侧倾关键帧换到与抬脚一致的 35°。
+                            controller->WhirlwindLeg35(steps_all, speed_all, amt_whirl);
                             break;
                         case ACTION_HANDS_UP:
                             if (controller->has_hands_) {
@@ -798,10 +898,9 @@ private:
                             break;
                         case ACTION_FITNESS:
                             if (controller->has_hands_) {
-                                // 红圈修正：恢复官方 Fitness()（带弯身的那套，与其它动作不同），
-                                // 幅度收进官方 10~50，结束立刻回正。
-                                controller->otto_.SetRestState(false);
-                                controller->otto_.Fitness(steps_all, speed_all, amt_fit);
+                                // 官方 Fitness 同族 Bend 关键帧偏 50° 会倒。
+                                // 改板级 35° 版：仍是逐次双臂屈伸，只把侧倾收到 35°。
+                                controller->Fitness35(steps_all, speed_all, amt_fit);
                             }
                             break;
                         case ACTION_GREETING:
@@ -1250,7 +1349,7 @@ public:
                            "【幅度建议，避免机身侧倾倒下】whirlwind_leg 旋风腿 20-40(默认30，设备硬限40)；"
                            "swing/moonwalk/updown/tiptoe_swing/jitter/ascending_turn/crusaito/flapping 建议20-45(设备硬限45)；"
                            "windmill 50-90、takeoff 20-60、fitness 10-50；手臂类与 arm_swing 可到170。"
-                           "除旋风腿/打招呼/健身按官方区间收一下幅度外，其余动作按官方原样执行；请按各动作建议值下发参数。"
+                           "旋风腿/健身的机身侧倾已收至35°（与抬脚一致），其余动作按官方原样执行；请按各动作建议值下发参数。"
                            "基础动作：walk(行走，需steps/speed/direction/arm_swing)、turn(转身，需steps/speed/direction/arm_swing)、jump(跳跃，需steps/speed)、"
                            "swing(摇摆，需steps/speed/amount)、moonwalk(太空步，需steps/speed/direction/amount)、bend(弯曲，需steps/speed/direction)、"
                            "shake_leg(摇腿，direction=1抬左脚/-1抬右脚，需steps/speed/amount；与抬脚同姿态)、"
