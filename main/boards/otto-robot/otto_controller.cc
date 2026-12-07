@@ -370,12 +370,14 @@ private:
     // 两个动作彼此不同，也与抬脚不同；其余 20+ 个动作一行不动。
     // ============================================================
 
-    // 这两个动作统一的机身侧倾基准：与抬脚完全一致（kBodyLeanBaseDeg = 35°）
-    static constexpr int kRedLeanDeg = kBodyLeanBaseDeg;
+    // 这两个动作统一的机身侧倾基准：默认与抬脚一致（35°）。
+    // ★ 想试 30°（或其它角度）只改下面这一个数，函数名里不带度数，
+    //   不会再出现"定义叫 XX30、调用还写 XX35"的编译错误。
+    static constexpr int kRedLeanDeg = 30;          // 30=更稳 / 35=与抬脚一致
     static constexpr int kFitnessFootAuxDeg = 20;   // 健身抬起脚辅助角
 
-    // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+35)/(90+kick)
-    void WhirlwindLeg30(int steps, int period_ms, int kick_deg) {
+    // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+kRedLeanDeg)/(90+kick)
+    void WhirlwindLegSafe(int steps, int period_ms, int kick_deg) {
         int rep = ClampStepCount(steps);
         if (rep > 20) rep = 20;
         int period = ClampGaitSpeed(period_ms);
@@ -406,7 +408,7 @@ private:
         int C[SERVO_COUNT] = {90, 90, support, raised, 45, 20};
         const double kPh20 = 20.0 * 3.141592653589793 / 180.0;
         double ph[SERVO_COUNT] = {kPh20, 0, 0, 0, kPh20, 0};
-        ESP_LOGI(TAG, "旋风腿(35°版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°、踢幅%d°，与抬脚同基准）",
+        ESP_LOGI(TAG, "旋风腿(安全侧倾版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°、踢幅%d°）",
                  C[LEFT_FOOT], C[RIGHT_FOOT], kRedLeanDeg, kick);
         otto_.Execute2(A, C, period, ph, (float)rep);
 
@@ -419,8 +421,8 @@ private:
         otto_.MoveServos(kReturnBodyMs, pose);
     }
 
-    // 健身：官方"弯身 + 双臂屈伸"结构，侧倾同样收到 35°
-    void Fitness35(int steps, int period_ms, int amp_deg) {
+    // 健身：官方"弯身 + 双臂屈伸"结构，侧倾取 kRedLeanDeg
+    void FitnessSafe(int steps, int period_ms, int amp_deg) {
         int rep = ClampStepCount(steps);
         if (rep > 10) rep = 10;
         int half = ClampGaitSpeed(period_ms) / 2;
@@ -441,7 +443,7 @@ private:
         pose[RIGHT_FOOT] = raised;
         otto_.MoveServos(half * 2, pose);
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
-        ESP_LOGI(TAG, "健身(35°版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°，与抬脚同基准）",
+        ESP_LOGI(TAG, "健身(安全侧倾版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°）",
                  pose[LEFT_FOOT], pose[RIGHT_FOOT], kRedLeanDeg);
 
         // 只动双手做屈伸，腿脚全程锁在 35° 侧倾姿态上
@@ -761,8 +763,9 @@ private:
                     // 现在除【红圈 3 个】外全部按官方原样透传，只保留对应
                     // MCP schema 的基础越界兜底（1~100 / 100~3000 / 0~170）。
                     //
-                    // 旋风腿 / 健身：走板级 35° 侧倾版（官方结构/时序/相位保留，
-                    //   只替换硬编码的脚部关键帧）；打招呼仍保持官方原版。
+                    // 旋风腿 / 健身：走板级安全侧倾版（官方结构/时序/相位保留，
+                    //   只替换硬编码的脚部关键帧，角度由 kRedLeanDeg 控制）；
+                    //   打招呼仍保持官方原版。
                     // amount 仍收进官方各自区间（旋风腿 20~40、健身 10~50）。
                     // 其余动作一律官方原样透传，不碰任何参数与节奏。
                     const int steps_all   = ClampStepCount(params.steps);
@@ -865,9 +868,9 @@ private:
                             break;
                         case ACTION_WHIRLWIND_LEG:
                             // 官方 C={90,90,180,160,...} 偏 90°/70° 必倒。
-                            // 改板级 35° 版：官方 Execute2 轨迹/相位/时序全保留，
-                            // 只把侧倾关键帧换到与抬脚一致的 35°。
-                            controller->WhirlwindLeg35(steps_all, speed_all, amt_whirl);
+                            // 改板级安全侧倾版：官方 Execute2 轨迹/相位/时序全保留，
+                            // 只把侧倾关键帧换成 kRedLeanDeg（默认 35°）。
+                            controller->WhirlwindLegSafe(steps_all, speed_all, amt_whirl);
                             break;
                         case ACTION_HANDS_UP:
                             if (controller->has_hands_) {
@@ -899,8 +902,8 @@ private:
                         case ACTION_FITNESS:
                             if (controller->has_hands_) {
                                 // 官方 Fitness 同族 Bend 关键帧偏 50° 会倒。
-                                // 改板级 35° 版：仍是逐次双臂屈伸，只把侧倾收到 35°。
-                                controller->Fitness35(steps_all, speed_all, amt_fit);
+                                // 改板级安全侧倾版：仍是逐次双臂屈伸，侧倾取 kRedLeanDeg。
+                                controller->FitnessSafe(steps_all, speed_all, amt_fit);
                             }
                             break;
                         case ACTION_GREETING:
