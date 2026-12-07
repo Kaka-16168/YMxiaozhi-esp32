@@ -375,7 +375,7 @@ private:
     static constexpr int kFitnessFootAuxDeg = 20;   // 健身抬起脚辅助角
 
     // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+35)/(90+kick)
-    void WhirlwindLeg35(int steps, int period_ms, int kick_deg) {
+    void WhirlwindLeg30(int steps, int period_ms, int kick_deg) {
         int rep = ClampStepCount(steps);
         if (rep > 20) rep = 20;
         int period = ClampGaitSpeed(period_ms);
