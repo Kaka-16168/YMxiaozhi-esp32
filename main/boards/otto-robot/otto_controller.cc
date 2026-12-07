@@ -251,8 +251,10 @@ private:
     static constexpr int kBodyLeanBaseDeg     = 35;   // 两侧统一侧倾角（原 25 + 左右偏置）
     static constexpr int kLeanBiasRaiseLeft   = 0;    // 抬左脚：与右脚同为 35°
     static constexpr int kLeanBiasRaiseRight  = 0;    // 抬右脚：与左脚同为 35°
-    static constexpr int kAssistFootDeg       = 60    // 抬起脚辅助/离地角（原 15° 推不动）
-    static constexpr int kAssistFootMaxDeg    = 55;   // 辅助角封顶，防站不稳
+    static constexpr int kAssistFootDeg       = 60;   // 抬起脚辅助/离地角（原 15° 推不动）
+    // 注意：分号必须写在 // 之前。写成 `= 60   // 注释;` 会把分号注释掉，
+    // GCC 报 "expected ';' at end of member declaration"（本次编译错误）。
+    static constexpr int kAssistFootMaxDeg    = 65;   // 封顶 ≥ kAssistFootDeg，否则 60 会被夹回 55
     static constexpr int kReturnFootMs        = 500;  // ③a 落脚承重，慢慢放
     static constexpr int kReturnBodyMs        = 1100;  // ③b 机身回正，更慢
     static constexpr int kReturnSettleMs      = 80;   // 两步之间稳一下
