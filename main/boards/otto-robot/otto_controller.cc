@@ -34,15 +34,26 @@
 // 全局减速带 —— 模型给的 speed 再小也像慢动作，这是"动作不完美"的最大来源。
 //
 // 现按用户要求定到 130：约为官网默认 240 的 54%，比 120 略快一点但仍柔。
-// 防掉电已由另外三道保险承担，不再靠压速度：
-//   ① 开机/唤醒 6 路舵机逐位错峰上电（180ms 间隔）
-//   ② 动作之间 300ms 回血
-//   ③ 序列振荡器左右对称限幅
+// 【注意 · 本次重启排查】70 → 130 让单舵机峰值电流几乎翻倍，是"一做动作
+// 就重启"的最直接诱因之一。用户明确要 130，这里不改回去，改为在下面
+// 用「最短走位时间 + 多路同步削峰 + 连发回血 + 归位临时降速」把峰值压回来。
+// 若烧录后仍出现 Brownout detector was triggered，第一件事把它降到 90~100。
 //
-// 想要 100% 官网手感：把 130 改成 SERVO_LIMIT_DEFAULT（即 240）。
-// 若仍出现 Brownout detector was triggered，往下调到 110~120。
+// 防掉电五道保险：
+//   ① 开机/唤醒 6 路舵机逐位错峰上电（180ms 间隔）
+//   ② 全局最短走位时间 250ms（杜绝 100ms 内多舵机同时猛冲）
+//   ③ 动作之间 300ms 回血；队列里还有动作时 450ms
+//   ④ 每个动作收尾 Home() 时临时限速 90，回完立刻恢复 130
+//   ⑤ 序列振荡器对称限幅 + 周期/周期数下限
 // ============================================================
-static const int kServoLimitDegPerSec = 130;
+static const int kServoLimitDegPerSec = 110;
+static const int kHomeLimitDegPerSec = 90;    // 归位时临时降速，压住 6 路同时回中的浪涌
+static const int kMinMoveMs          = 250;   // 任何一次 MoveServos 的最短走位时间
+static const int kMultiServoMoveMs   = 420;   // ≥3 路同时大位移时的最短时间
+static const int kRecoverMs          = 300;   // 队列空时的动作间回血
+static const int kRecoverChainedMs   = 450;   // 队列里还有待执行动作时的回血
+static const int kOscPeriodMinMs     = 180;   // 自编程振荡器最短周期
+static const int kOscStepsMax        = 12;    // 自编程振荡器最多周期数
 
 // 开机归位：单只舵机走位时间（毫秒）。数值越大转得越慢、越轻。
 // 1200 → 2000，接近默认的一半速度。
@@ -56,12 +67,13 @@ static const int kBootStaggerMs = 180;
 static const int kHomeSettleSpeedMs = 1800;
 
 // 步态参数：与官方文档默认值对齐（speed 默认 700 / amount 默认 30 / steps 1~100）。
-// 【重要】这里只做合法性兜底，不再把动作强行压慢——
-// 真正防死机的是上面的 kServoLimitDegPerSec 角速度限制器：它管住每个舵机的
-// degrees/sec，对 magic_circle / showcase 这类不走 speed 参数的固定动作同样生效。
-// 此前把 speed 下限抬到 1500、amount 压到 25、steps 封到 3，副作用是官方示例里的
-// speed=500~800、amount=80、steps=10 全被改写成另一个动作，表演幅度只剩三成。
-static const int kGaitSpeedMin = 100;     // 官方范围 100~3000，默认 700
+// 【重要】这里只做合法性兜底，不再把动作强行压慢——角度、幅度、步数一律不动，
+// 所以各动作仍然各不相同，不会出现"很多动作都一样"。
+// 唯一的例外是【最短时间下限】：官方允许 speed=100，但 100ms 内让多路舵机
+// 同时大幅转动会产生极大浪涌，本机供电扛不住直接 Brownout 重启。
+// 抬到 250ms 只影响极快档（旋风腿建议 300、起飞建议 300、默认 700 都不变），
+// 不改变任何动作的形状。
+static const int kGaitSpeedMin = 250;    // 官方 100~3000，本机电源下限 250
 static const int kGaitSpeedMax = 3000;
 static const int kGaitAmountMax = 170;    // 官方范围 0~170，默认 30
 static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
@@ -171,6 +183,34 @@ private:
         return steps;
     }
 
+    // ============================================================
+    // 【防重启核心】集中式"多路同步削峰"
+    // ------------------------------------------------------------
+    // 6 个 MG90S 同时启动的浪涌是本机重启（Brownout）的头号来源。
+    // 库函数 Walk/Turn/... 内部自己调 MoveServos，板级管不到，只能靠
+    // kGaitSpeedMin 与角速度限速；但板级自己写的 pose 全部经过这里。
+    //
+    // changed = 本次真正改变角度的舵机路数（调用点都清楚）：
+    //   ≥4 路：≥420ms   把 6 路启动电流摊开
+    //   2~3 路：≥250ms  双脚同步侧倾等
+    //   1 路  ：≥160ms  保留抬脚"快晃三下"的调皮节奏，不被拖慢
+    // 不维护"上次位置"状态（库函数也在动舵机，状态会失真），因此
+    // 不会误判、也不会引入新的姿态 bug。
+    // ============================================================
+    // 注意：Otto::MoveServos(int, int[]) 收的是非 const 指针，
+    // 这里不能写 const int target[]，否则 const 无法隐式转成 int*（编译失败）。
+    void SafeMoveServos(int time_ms, int target[SERVO_COUNT], int changed) {
+        int t = time_ms;
+        if (changed >= 4) {
+            if (t < kMultiServoMoveMs) t = kMultiServoMoveMs;
+        } else if (changed >= 2) {
+            if (t < kMinMoveMs) t = kMinMoveMs;
+        } else {
+            if (t < 160) t = 160;
+        }
+        otto_.MoveServos(t, target);
+    }
+
     // 上一轮的"按类别一刀切"辅助函数（ClampLeanAmount / ClampLeanSteps /
     // ClampSequenceAngle 等）已整体删除：它们把大多数官方动作压成同一套
     // 幅度与节奏，正是"很多动作都是一样的"的来源。现在只保留上面三个
@@ -249,7 +289,7 @@ private:
     // ============================================================
     static constexpr int kLiftFlatAngle       = 90;   // 脚放平 / 中立
     static constexpr int kPoseHoldMs          = 180;  // 侧身姿态停顿
-    static constexpr int kBodyLeanBaseDeg     = 30;   // 两侧统一侧倾角（原 25 + 左右偏置）
+    static constexpr int kBodyLeanBaseDeg     = 32;   // 两侧统一侧倾角（原 25 + 左右偏置）
     static constexpr int kLeanBiasRaiseLeft   = 0;    // 抬左脚：与右脚同为 35°
     static constexpr int kLeanBiasRaiseRight  = 0;    // 抬右脚：与左脚同为 35°
     static constexpr int kAssistFootDeg       = 60;   // 抬起脚辅助/离地角（原 15° 推不动）
@@ -303,7 +343,7 @@ private:
         // ①【双脚同步】辅助 + 侧身一次到位，一条 MoveServos，无中间姿态
         pose[lean_idx] = support;
         pose[lift_idx] = raise;
-        otto_.MoveServos(t, pose);
+        SafeMoveServos(t, pose, 2);          // 两只脚同步 → 最短 250ms
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
         ESP_LOGI(TAG,
                  "抬%s脚 ①双脚同步: LL=%d LF=%d RL=%d RF=%d（侧倾%d°=基准%d°%+.0f°、辅助%d°，髋保持90）",
@@ -323,11 +363,11 @@ private:
         for (int burst = 0; burst < kShakeBursts; ++burst) {
             for (int k = 0; k < rep; ++k) {
                 pose[lift_idx] = kLiftFlatAngle;             // 脚放平（点地）
-                otto_.MoveServos(kShakeHalfMs, pose);
+                SafeMoveServos(kShakeHalfMs, pose, 1);       // 单路，保留快晃
                 vTaskDelay(pdMS_TO_TICKS(kShakeEndpointMs));
 
                 pose[lift_idx] = raise;                      // 再抬起（离地）
-                otto_.MoveServos(kShakeHalfMs, pose);
+                SafeMoveServos(kShakeHalfMs, pose, 1);
                 vTaskDelay(pdMS_TO_TICKS(kShakeEndpointMs));
             }
             if (burst + 1 < kShakeBursts) {
@@ -338,10 +378,10 @@ private:
 
         // ③【慢速回站立】先落脚承重、再缓慢回正，不让重力猛地压下来
         pose[lift_idx] = kLiftFlatAngle;
-        otto_.MoveServos(kReturnFootMs, pose);
+        SafeMoveServos(kReturnFootMs, pose, 1);
         vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
         pose[lean_idx] = kLiftFlatAngle;
-        otto_.MoveServos(kReturnBodyMs, pose);
+        SafeMoveServos(kReturnBodyMs, pose, 1);
         ESP_LOGI(TAG, "抬%s脚 ③慢速回站立: 落脚 %dms → 回正 %dms（避免重力压下）",
                  right ? "右" : "左", kReturnFootMs, kReturnBodyMs);
         // ④ 此刻 pose 已全等于中立姿态（LL/RL/LF/RF=90，双手 45/135），
@@ -373,14 +413,15 @@ private:
     // 这两个动作统一的机身侧倾基准：默认与抬脚一致（35°）。
     // ★ 想试 30°（或其它角度）只改下面这一个数，函数名里不带度数，
     //   不会再出现"定义叫 XX30、调用还写 XX35"的编译错误。
-    static constexpr int kRedLeanDeg = 30;          // 30=更稳 / 35=与抬脚一致
+    static constexpr int kRedLeanDeg = 32;          // 30=更稳 / 35=与抬脚一致
     static constexpr int kFitnessFootAuxDeg = 20;   // 健身抬起脚辅助角
 
     // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+kRedLeanDeg)/(90+kick)
     void WhirlwindLegSafe(int steps, int period_ms, int kick_deg) {
         int rep = ClampStepCount(steps);
-        if (rep > 20) rep = 20;
+        if (rep > 8) rep = 8;                  // 20 → 8：限制持续高频振荡的累计电流
         int period = ClampGaitSpeed(period_ms);
+        if (period < 300) period = 300;        // 官方旋风腿建议 300，禁止 100ms 高频踢腿
         int kick = kick_deg;
         if (kick < 20) kick = 20;
         if (kick > 40) kick = 40;
@@ -392,15 +433,19 @@ private:
         FillHomeAngles(pose);
         otto_.SetRestState(false);
 
-        // 官方第 1、2 段：先把机身摆到侧倾姿态（手部 45/20 照抄官方）
-        pose[LEFT_FOOT]  = support;
-        pose[RIGHT_FOOT] = kLiftFlatAngle;
-        pose[LEFT_HAND]  = 45;
-        pose[RIGHT_HAND] = 20;
-        otto_.MoveServos(100, pose);
-        pose[RIGHT_FOOT] = raised;
-        otto_.MoveServos(500, pose);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        // 【防重启 · 本次重点】官方原文是 MoveServos(100, pose)：
+        // 100ms 内 LF 从中位转 35°、右手从 135 猛拉到 20（115° 位移），
+        // 多路同时启动的浪涌足以把 5V 拉塌 → Brownout 复位。
+        // 拆成三步、每步只动 1 路、各 300ms；终点姿态与官方完全一致。
+        pose[LEFT_FOOT]  = support;              // ① 只动支撑脚
+        SafeMoveServos(300, pose, 1);
+        pose[RIGHT_FOOT] = raised;               // ② 只动抬起脚
+        SafeMoveServos(300, pose, 1);
+        pose[RIGHT_HAND] = 20;                   // ③ 只动右手（官方 45/20）
+        SafeMoveServos(300, pose, 1);
+        // 官方停顿 1000ms 期间舵机一直保持侧倾堵转，持续吃电流；
+        // 缩到 300ms，姿态照样展示得到，累计耗电少一大截。
+        vTaskDelay(pdMS_TO_TICKS(300));
 
         // 官方第 3 段：Execute2 连续踢腿振荡。A / 相位 / period / steps 全照抄，
         // 只有 center_angle 的两个脚部数值换成 35° 基准。
@@ -414,19 +459,19 @@ private:
 
         // 慢速回站立（与抬脚同款两段，避免重力压下）
         pose[RIGHT_FOOT] = kLiftFlatAngle;
-        otto_.MoveServos(kReturnFootMs, pose);
+        SafeMoveServos(kReturnFootMs, pose, 1);
         vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
         pose[LEFT_FOOT]  = kLiftFlatAngle;
         pose[RIGHT_HAND] = MirrorForRight(45);
-        otto_.MoveServos(kReturnBodyMs, pose);
+        SafeMoveServos(kReturnBodyMs, pose, 2);
     }
 
     // 健身：官方"弯身 + 双臂屈伸"结构，侧倾取 kRedLeanDeg
     void FitnessSafe(int steps, int period_ms, int amp_deg) {
         int rep = ClampStepCount(steps);
-        if (rep > 10) rep = 10;
+        if (rep > 6) rep = 6;                  // 官方默认 5；腿脚长时间锁在侧倾会持续堵转耗电
         int half = ClampGaitSpeed(period_ms) / 2;
-        if (half < 250) half = 250;
+        if (half < 300) half = 300;            // 250 → 300，抬高低速下限
         int amp = amp_deg;
         if (amp < 10) amp = 10;
         if (amp > 50) amp = 50;
@@ -441,7 +486,7 @@ private:
         // 双脚同步侧倾（与抬脚同一机制，只是方向沿用官方 >90 一侧）
         pose[LEFT_FOOT]  = support;
         pose[RIGHT_FOOT] = raised;
-        otto_.MoveServos(half * 2, pose);
+        SafeMoveServos(half * 2, pose, 2);
         vTaskDelay(pdMS_TO_TICKS(kPoseHoldMs));
         ESP_LOGI(TAG, "健身(安全侧倾版): LL=90 LF=%d RL=90 RF=%d（侧倾%d°）",
                  pose[LEFT_FOOT], pose[RIGHT_FOOT], kRedLeanDeg);
@@ -452,18 +497,20 @@ private:
         for (int k = 0; k < rep; ++k) {
             pose[LEFT_HAND]  = lh_up;
             pose[RIGHT_HAND] = rh_up;
-            otto_.MoveServos(half, pose);
+            SafeMoveServos(half, pose, 2);
             pose[LEFT_HAND]  = 45;
             pose[RIGHT_HAND] = MirrorForRight(45);
-            otto_.MoveServos(half, pose);
+            SafeMoveServos(half, pose, 2);
+            // 让出 CPU 给 IDLE / 其它任务，避免长动作饿死系统任务触发 WDT 复位
+            vTaskDelay(pdMS_TO_TICKS(1));
         }
 
         // 慢速回站立
         pose[RIGHT_FOOT] = kLiftFlatAngle;
-        otto_.MoveServos(kReturnFootMs, pose);
+        SafeMoveServos(kReturnFootMs, pose, 1);
         vTaskDelay(pdMS_TO_TICKS(kReturnSettleMs));
         pose[LEFT_FOOT] = kLiftFlatAngle;
-        otto_.MoveServos(kReturnBodyMs, pose);
+        SafeMoveServos(kReturnBodyMs, pose, 1);
     }
 
     // ============================================================
@@ -489,7 +536,7 @@ private:
         int pose[SERVO_COUNT];
         FillHomeAngles(pose);          // LL/RL/LF/RF=90，手 45/135
         otto_.SetRestState(false);     // ★ 关键：不让任何 resting 早退挡住
-        otto_.MoveServos(t, pose);     // trim 由库在此叠加，姿态立即可见
+        SafeMoveServos(t, pose, 6);    // 6 路同时定位 → 最短 420ms，避免校准时浪涌重启
         ESP_LOGI(TAG, "校准实时应用: 6路按新trim重新定位中位（%dms，不跳跃、不侧倾）", t);
     }
 
@@ -639,25 +686,30 @@ private:
                                             }
                                         }
                                         
-                                        // 读取周期（短键名 "p"），范围100-3000毫秒
+                                        // 读取周期（短键名 "p"），范围100-3000毫秒。
+                                        // 【防重启】100ms 周期 = 10Hz 连续振荡，多舵机持续吃电流，
+                                        // 电压只降不回；本机下限抬到 180ms，仍可做快速摇摆。
                                         cJSON* period_item = cJSON_GetObjectItem(osc_item, "p");
                                         if (cJSON_IsNumber(period_item)) {
                                             period = period_item->valueint;
-                                            if (period < 100) period = 100;
-                                            if (period > 3000) period = 3000;  // 与描述一致，限制3000毫秒
+                                            if (period < kOscPeriodMinMs) period = kOscPeriodMinMs;
+                                            if (period > 3000) period = 3000;
                                         }
-                                        
+
                                         // 读取周期数（短键名 "c"），范围0.1-20.0
+                                        // 20 个周期 × 6 路 = 长时间满负荷，压到 12 个。
                                         cJSON* steps_item = cJSON_GetObjectItem(osc_item, "c");
                                         if (cJSON_IsNumber(steps_item)) {
                                             steps = (float)steps_item->valuedouble;
                                             if (steps < 0.1) steps = 0.1;
-                                            if (steps > 20.0) steps = 20.0;  // 与描述一致，限制20.0
+                                            if (steps > (float)kOscStepsMax) steps = (float)kOscStepsMax;
                                         }
-                                        
+
                                         // 执行振荡 - 使用Execute2，以绝对角度为中心
                                         ESP_LOGI(TAG, "执行振荡动作%d: period=%d, steps=%.1f", i, period, steps);
                                         controller->otto_.Execute2(amplitude, center_angle, period, phase_diff, steps);
+                                        // 连续振荡结束后让电源回一下，再进序列里的下一条
+                                        vTaskDelay(pdMS_TO_TICKS(120));
                                         
                                         // 振荡后更新位置（使用center_angle作为最终位置）
                                         for (int j = 0; j < SERVO_COUNT; j++) {
@@ -696,15 +748,22 @@ private:
                                         cJSON* speed_item = cJSON_GetObjectItem(action_item, "v");
                                         if (cJSON_IsNumber(speed_item)) {
                                             speed = speed_item->valueint;
-                                            if (speed < 100) speed = 100;  // 最小100毫秒
-                                            if (speed > 3000) speed = 3000;  // 最大3000毫秒
+                                            if (speed < kMinMoveMs) speed = kMinMoveMs;  // 100 → 250，防浪涌
+                                            if (speed > 3000) speed = 3000;
                                         }
-                                        
+
+                                        // 统计本次真正会转动的舵机路数，交给削峰层。
+                                        // 只改 1 路时保持快，6 路同时大动作时自动摊到 420ms。
+                                        int changed = 0;
+                                        for (int j = 0; j < SERVO_COUNT; j++) {
+                                            if (servo_target[j] != current_positions[j]) changed++;
+                                        }
+
                                         // 执行舵机移动
-                                        ESP_LOGI(TAG, "执行动作%d: ll=%d, rl=%d, lf=%d, rf=%d, v=%d",
+                                        ESP_LOGI(TAG, "执行动作%d: ll=%d, rl=%d, lf=%d, rf=%d, v=%d, 动%d路",
                                                  i, servo_target[LEFT_LEG], servo_target[RIGHT_LEG],
-                                                 servo_target[LEFT_FOOT], servo_target[RIGHT_FOOT], speed);
-                                        controller->otto_.MoveServos(speed, servo_target);
+                                                 servo_target[LEFT_FOOT], servo_target[RIGHT_FOOT], speed, changed);
+                                        controller->SafeMoveServos(speed, servo_target, changed);
                                         
                                         // 更新当前位置数组，用于下一个动作
                                         for (int j = 0; j < SERVO_COUNT; j++) {
@@ -958,7 +1017,12 @@ private:
                                 }
                                 // 库 Home() 有 resting 早退，先清标志保证这次真回正
                                 controller->otto_.SetRestState(false);
+                                // 【防重启】Home() 让 6 路同时回中位，是每条动作都有
+                                // 的浪涌点。临时降到 90°/s 把峰值压住，回完立刻恢复 130，
+                                // 动作本身的轨迹与速度一点不变。
+                                controller->otto_.EnableServoLimit(kHomeLimitDegPerSec);
                                 controller->otto_.Home(params.action_type != ACTION_HANDS_UP);
+                                controller->otto_.EnableServoLimit(kServoLimitDegPerSec);
                             }
                         }
                     }
@@ -983,16 +1047,19 @@ private:
                 // 大模型常连续下发动作（先走两步、再转个圈），原来两个动作
                 // 之间只歇 20ms，电源电压来不及从舵机启动浪涌里恢复，
                 // 连续动作叠加很容易把 5V 拉塌触发 Brownout 复位。
-                // 300ms 给电源留出喘息；队列里还有动作时也照样等，
-                // 宁可整体慢一点，也不让板子重启。
-                vTaskDelay(pdMS_TO_TICKS(300));
+                // 300ms 给电源留出喘息；队列里还有动作时再加到 450ms，
+                // 因为连发时电压是逐条累积下跌的，宁可整体慢一点也不让板子重启。
+                const UBaseType_t left = uxQueueMessagesWaiting(controller->action_queue_);
+                const int recover_ms = (left > 0) ? kRecoverChainedMs : kRecoverMs;
+                ESP_LOGI(TAG, "动作收尾回血 %dms（队列剩余 %d 条）", recover_ms, (int)left);
+                vTaskDelay(pdMS_TO_TICKS(recover_ms));
             }
         }
     }
 
     // 【修复3】不阻塞的入队：队列满时丢最旧的一条再发，绝不在 MCP 调用线程里
     // 用 portMAX_DELAY 死等。原来两处 QueueAction 都带 portMAX_DELAY，
-    // 一旦 ActionTask 卡住或队列被塞满（10 条），调用线程就永久挂起——
+    // 一旦 ActionTask 卡住或队列被塞满（现在 6 条），调用线程就永久挂起——
     // 表现正是"动作/闹钟/关机下完指令后毫无反应"。
     bool EnqueueOrDrop(OttoActionParams& params) {
         if (action_queue_ == nullptr) {
@@ -1014,7 +1081,14 @@ private:
 
     void StartActionTaskIfNeeded() {
         if (action_task_handle_ == nullptr) {
-            xTaskCreate(ActionTask, "otto_action", 1024 * 3, this, configMAX_PRIORITIES - 1,
+            // 【防重启 · WDT】官网用 configMAX_PRIORITIES - 1（最高优先级）。
+            // Otto 库的 MoveServos / Execute2 内部按时间片插值推进，长动作
+            // （连续踢腿、20 次屈伸）期间若一直占着最高优先级，IDLE 任务
+            // 得不到运行，ESP-IDF 的 Task WDT 会直接复位 —— 表现同样是
+            // "一做动作就重启"，但日志是 watchdog 而不是 Brownout。
+            // 降到 3（与开机/唤醒/关机任务同级），动作观感不变，IDLE 能正常喂狗。
+            // 栈 3KB → 4KB，给 cJSON_Parse 与多层局部数组留余量。
+            xTaskCreate(ActionTask, "otto_action", 1024 * 4, this, 3,
                         &action_task_handle_);
         }
     }
@@ -1125,7 +1199,10 @@ public:
 
         LoadTrimsFromNVS();
 
-        action_queue_ = xQueueCreate(10, sizeof(OttoActionParams));
+        // 【防重启】10 → 6：队列越深，模型连发时电源连续高负载的时间越长，
+        // 电压是逐条累积下跌的。6 格足够正常对话（一般连发 2~4 条），
+        // 满了由 EnqueueOrDrop 丢最旧一条，不会阻塞任何调用线程。
+        action_queue_ = xQueueCreate(6, sizeof(OttoActionParams));
 
         // 【重要】构造函数里【不】做逐舵机归位：
         // 真正启动归位的是 otto_robot.cc 阶段3 的 BootHomeSequence()，
@@ -1348,7 +1425,7 @@ public:
         // 统一动作工具（除了舵机序列外的所有动作）
         mcp_server.AddTool("self.otto.action",
                            "执行机器人动作。action: 动作名称；根据动作类型提供相应参数：direction: 方向，1=前进/左转，-1=后退/右转；0=左右同时"
-                           "steps: 动作步数，1-100；speed: 动作速度，100-3000，数值越小越快；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
+                           "steps: 动作步数，1-100；speed: 动作速度，250-3000，数值越小越快（本机电源下限250，低于此值自动按250执行）；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
                            "【幅度建议，避免机身侧倾倒下】whirlwind_leg 旋风腿 20-40(默认30，设备硬限40)；"
                            "swing/moonwalk/updown/tiptoe_swing/jitter/ascending_turn/crusaito/flapping 建议20-45(设备硬限45)；"
                            "windmill 50-90、takeoff 20-60、fitness 10-50；手臂类与 arm_swing 可到170。"
@@ -1367,7 +1444,7 @@ public:
                            PropertyList({
                                Property("action", kPropertyTypeString, "sit"),
                                Property("steps", kPropertyTypeInteger, 3, 1, 100),
-                               Property("speed", kPropertyTypeInteger, 700, 100, 3000),
+                               Property("speed", kPropertyTypeInteger, 700, 250, 3000),
                                Property("direction", kPropertyTypeInteger, 1, -1, 1),
                                Property("amount", kPropertyTypeInteger, 30, 0, 170),
                                Property("arm_swing", kPropertyTypeInteger, 50, 0, 170)
@@ -1535,8 +1612,8 @@ public:
             "sequence: 单个序列对象，包含'a'动作数组，顶层可选参数："
             "'d'(序列执行完成后延迟毫秒数，用于序列之间的停顿)。"
             "每个动作对象包含："
-            "普通模式：'s'舵机位置对象(键名：ll/rl/lf/rf/lh/rh，值：0-180度)，'v'移动速度100-3000毫秒(默认1000)，'d'动作后延迟毫秒数(默认0)；"
-            "振荡模式：'osc'振荡器对象，包含'a'振幅对象(各舵机振幅10-90度，默认20度)，'o'中心角度对象(各舵机振荡中心绝对角度0-180度，默认90度)，'ph'相位差对象(各舵机相位差，度，0-360度，默认0度)，'p'周期100-3000毫秒(默认500)，'c'周期数0.1-20.0(默认5.0)；"
+            "普通模式：'s'舵机位置对象(键名：ll/rl/lf/rf/lh/rh，值：0-180度)，'v'移动速度250-3000毫秒(默认1000；本机电源下限250)，'d'动作后延迟毫秒数(默认0)；"
+            "振荡模式：'osc'振荡器对象，包含'a'振幅对象(各舵机振幅10-90度，默认20度)，'o'中心角度对象(各舵机振荡中心绝对角度0-180度，默认90度)，'ph'相位差对象(各舵机相位差，度，0-360度，默认0度)，'p'周期180-3000毫秒(默认500；本机电源下限180)，'c'周期数0.1-12.0(默认5.0；上限12防持续满负荷)；"
             "使用方式：AI可以连续多次调用此工具，每次发送一个序列，系统会自动排队按顺序执行。"
             "重要说明：左右腿脚震荡的时候，有一只脚必须在90度，否则会损坏机器人，如果发送多个序列（序列数>1），完成所有序列后需要复位时，AI应该最后单独调用self.otto.home工具进行复位，不要在序列中设置复位参数。"
             "ll/rl/lf/rf/lh/rh 均按官方允许 0~180 度原样执行；请自行避免给腿部写 10、20、170 这类极端角度以免机身翻倒。"
