@@ -71,6 +71,24 @@ void Otto::DetachServos() {
 }
 
 ///////////////////////////////////////////////////////////////////
+//-- 【语音组合动作】手部姿势锁定 -------------------------------//
+// 只改变"库怎么写手部"，完全不碰腿部参数与轨迹。
+// 角度语义：lh 0=向下/180=向上；rh 0=向上/180=向下（左右镜像）。
+///////////////////////////////////////////////////////////////////
+void Otto::SetHandPoseLock(int left_hand_angle, int right_hand_angle) {
+    if (!has_hands_) {
+        return;                       // 无手板型不锁，避免空转
+    }
+    hand_pose_locked_ = true;
+    hand_lock_lh_ = std::clamp(left_hand_angle, 0, 180);
+    hand_lock_rh_ = std::clamp(right_hand_angle, 0, 180);
+}
+
+void Otto::ClearHandPoseLock() {
+    hand_pose_locked_ = false;
+}
+
+///////////////////////////////////////////////////////////////////
 //-- OSCILLATORS TRIMS ------------------------------------------//
 ///////////////////////////////////////////////////////////////////
 void Otto::SetTrims(int left_leg, int right_leg, int left_foot, int right_foot, int left_hand,
@@ -98,6 +116,14 @@ void Otto::SetTrims(int left_leg, int right_leg, int left_foot, int right_foot, 
 void Otto::MoveServos(int time, int servo_target[]) {
     if (GetRestState() == true) {
         SetRestState(false);
+    }
+
+    // 【手部姿势锁定】库内所有 MoveServos 调用点传的都是局部临时数组
+    // （up/down/bend1/homes/target/C...），原地覆写安全，不会污染别处。
+    // 覆盖必须在读取 start[]（当前位置）之前，插值才会朝锁定角走。
+    if (hand_pose_locked_) {
+        servo_target[LEFT_HAND]  = hand_lock_lh_;
+        servo_target[RIGHT_HAND] = hand_lock_rh_;
     }
 
     if (time <= 10) {
@@ -155,10 +181,22 @@ void Otto::OscillateServos(int amplitude[SERVO_COUNT], int offset[SERVO_COUNT], 
                            double phase_diff[SERVO_COUNT], float cycle = 1) {
     for (int i = 0; i < SERVO_COUNT; i++) {
         if (servo_pins_[i] != -1) {
-            servo_[i].SetO(offset[i]);
-            servo_[i].SetA(amplitude[i]);
-            servo_[i].SetT(period);
-            servo_[i].SetPh(phase_diff[i]);
+            if (hand_pose_locked_ && (i == LEFT_HAND || i == RIGHT_HAND)) {
+                // Oscillator 的 O 是"相对 90 的偏移"（见 Execute2:
+                // offset = center_angle - 90）。锁定时令 A=0，
+                // Refresh() 每帧输出恒为 90 + (lock-90) = lock，
+                // 手部在整个步态过程中纹丝不动。
+                const int lock_angle = (i == LEFT_HAND) ? hand_lock_lh_ : hand_lock_rh_;
+                servo_[i].SetO(lock_angle - 90);
+                servo_[i].SetA(0);
+                servo_[i].SetT(period);
+                servo_[i].SetPh(0);
+            } else {
+                servo_[i].SetO(offset[i]);
+                servo_[i].SetA(amplitude[i]);
+                servo_[i].SetT(period);
+                servo_[i].SetPh(phase_diff[i]);
+            }
         }
     }
 
@@ -237,7 +275,10 @@ void Otto::Home(bool hands_down) {
         int max_delta = 0;
         for (int i = 0; i < SERVO_COUNT; i++) {
             if (i == LEFT_HAND || i == RIGHT_HAND) {
-                if (hands_down) {
+                if (hand_pose_locked_) {
+                    // 组合动作 hold 期间万一被 Home，也不能把姿势冲掉。
+                    homes[i] = (i == LEFT_HAND) ? hand_lock_lh_ : hand_lock_rh_;
+                } else if (hands_down) {
                     // 如果需要复位手部，设置为默认值
                     if (i == LEFT_HAND) {
                         homes[i] = HAND_HOME_POSITION;
@@ -340,8 +381,8 @@ void Otto::Turn(float steps, int period, int dir, int amount) {
     //-- Same coordination than for walking (see Otto::walk)
     //-- The Amplitudes of the hip's oscillators are not igual
     //-- When the right hip servo amplitude is higher, the steps taken by
-    //--   the right leg are bigger than the left. So, the robot describes an
-    //--   left arc
+    //-- the right leg are bigger than the left. So, the robot describes an
+    //-- left arc
     int A[SERVO_COUNT] = {30, 30, 30, 30, 0, 0};
     int O[SERVO_COUNT] = {0, 0, 5, -5, HAND_HOME_POSITION - 90, HAND_HOME_POSITION};
     double phase_diff[SERVO_COUNT] = {0, 0, DEG2RAD(-90), DEG2RAD(-90), 0, 0};
