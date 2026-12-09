@@ -7,6 +7,7 @@
 
 #include <cstdlib> 
 #include <cstring>
+#include <string>
 
 #include "application.h"
 #include "board.h"
@@ -17,8 +18,28 @@
 #include "sdkconfig.h"
 #include "settings.h"
 #include <wifi_manager.h>
+#include <driver/gpio.h>
 
 #define TAG "OttoController"
+
+// ============================================================
+// 【可选硬件】舵机 V+ 高边开关（彻底断电用）
+// ------------------------------------------------------------
+// 软件能做到的极限是「关掉 PWM 输出」：舵机不再有保持力矩、不再驱动电机，
+// 静态电流降到接近 0，工程上等同断电；但 V+ 仍然带电。
+// 若你在舵机 V+ 串了一颗 MOSFET / 负载开关，用 GPIO 控制，
+// 就在 config.h 里加一行（换成你实际接的脚，写【数字编号】，
+// 不要写 GPIO_NUM_12 —— #if 预处理里枚举名会被当成 0）：
+//     #define OTTO_SERVO_POWER_EN_PIN 12
+// 编译后关机时会把 V+ 真正切断，唤醒时再合上，实现物理级断电。
+// 未定义时默认 GPIO_NUM_NC，本文件不会碰任何额外引脚，零副作用。
+// 注意：该脚必须是高电平导通（高边 N-MOS/负载开关 EN），低电平关断。
+// ============================================================
+#ifndef OTTO_SERVO_POWER_EN_PIN
+#define OTTO_SERVO_POWER_EN_PIN -1
+#endif
+static constexpr gpio_num_t kServoPowerEnPin =
+    static_cast<gpio_num_t>(OTTO_SERVO_POWER_EN_PIN);   // -1 == GPIO_NUM_NC
 
 // ============================================================
 // 【温柔化参数】集中放这里，想更慢就调小数值
@@ -46,7 +67,7 @@
 //   ④ 每个动作收尾 Home() 时临时限速 90，回完立刻恢复 130
 //   ⑤ 序列振荡器对称限幅 + 周期/周期数下限
 // ============================================================
-static const int kServoLimitDegPerSec = 110;
+static const int kServoLimitDegPerSec = 100;
 static const int kHomeLimitDegPerSec = 90;    // 归位时临时降速，压住 6 路同时回中的浪涌
 static const int kMinMoveMs          = 250;   // 任何一次 MoveServos 的最短走位时间
 static const int kMultiServoMoveMs   = 420;   // ≥3 路同时大位移时的最短时间
@@ -77,6 +98,22 @@ static const int kGaitSpeedMin = 250;    // 官方 100~3000，本机电源下限
 static const int kGaitSpeedMax = 3000;
 static const int kGaitAmountMax = 170;    // 官方范围 0~170，默认 30
 static const int kStepCountMax = 100;     // 官方范围 1~100，默认 3
+
+// ============================================================
+// 【连续步态专用电源保护】只作用于 ACTION_WALK / ACTION_TURN
+// ------------------------------------------------------------
+// Walk/Turn 是库函数，内部自己连续调 MoveServos，板级 SafeMoveServos()
+// 削峰层管不到；而且它是"多步不间断"，比单次 pose 更吃电：
+// 原来 steps 可到 100、speed 下限 250ms、臂摆 170°，最坏连续 25 秒
+// 6 舵机交替堵转，中间一步回血都没有 → 电压逐波下跌，必然 Brownout。
+// 这三个常量只在这两个 case 里用局部值覆盖，其余 24 个官方动作一行不动。
+// 12 步 × 350ms ≈ 4.2 秒封顶；官方默认 steps=3 / speed=700 / 臂摆50，
+// 正常"走两步、转个圈"完全无感。
+// 若改完仍偶发重启：把 kWalkSpeedMinMs 提到 450，或把全局限速降到 100。
+// ============================================================
+static const int kWalkStepsPowerMax = 12;   // 连续步态最多步数
+static const int kWalkSpeedMinMs    = 350;  // 连续步态最短周期（单次 pose 仍 250）
+static const int kWalkArmSwingMax   = 60;   // 臂摆上限（默认 50）
 // ============================================================
 // 【本次回退】撤销"12 个动作按类别一刀切限幅"
 // ------------------------------------------------------------
@@ -108,7 +145,10 @@ private:
     QueueHandle_t action_queue_;
     bool has_hands_ = false;
     bool is_action_in_progress_ = false;
-    bool is_asleep_ = false;            // 软关机待机标志（舵机已停在中立姿态）
+    bool is_asleep_ = false;            // 软关机待机标志（舵机已断电）
+    // 舵机当前是否供电/PWM 有效。开机 true；Sleep() 断开后 false。
+    // 用默认成员初始化，不进初始化列表（避免 -Werror=reorder）。
+    bool servos_powered_ = true;
     // 唤醒逐位归位任务是否在运行：防止连续两次"卡卡"起两个任务抢舵机。
     // 默认成员初始化，不进初始化列表（避免 -Werror=reorder）。
     bool wake_home_busy_ = false;
@@ -123,6 +163,12 @@ private:
         int direction;
         int amount;
         char servo_sequence_json[512];  // 用于存储舵机序列的JSON字符串
+        // 【语音组合动作】下面三个用默认成员初始化，老代码里
+        // OttoActionParams params = {a, b, c, d, e, ""}; 的聚合初始化
+        // 在 C++17 下会自动把它们填 0，无需改动任何既有调用点。
+        int combo_pose = 0;    // ComboPose 枚举，0=不摆姿势
+        int combo_action = 0;  // 主动作的 ACTION_* 值；0=只摆姿势不移动
+        int combo_hold = 0;    // 1=做完保持姿势、不自动归位（供连续指令衔接）
     };
 
     enum ActionType {
@@ -156,7 +202,27 @@ private:
         ACTION_WHIRLWIND_LEG = 19,   // 旋风腿
         ACTION_LIFT_LEFT_FOOT = 29,  // 抬左脚（双脚同步 LF=135 RF=115，只晃 LF，慢速回站立）
         ACTION_LIFT_RIGHT_FOOT = 30, // 抬右脚（双脚同步 LF=65 RF=45，只晃 RF，慢速回站立）
-        ACTION_APPLY_TRIM = 31       // 校准页专用：按新 trim 重新定位中位（不是"动作"）
+        ACTION_APPLY_TRIM = 31,      // 校准页专用：按新 trim 重新定位中位（不是"动作"）
+        ACTION_COMBO = 32            // 【语音组合动作】姿势 + 主动作，一次调用完成
+    };
+
+    // ============================================================
+    // 【语音组合动作 · 手部姿势】
+    // 角度语义来自 MCP 描述：lh 0=完全向下/180=完全向上；
+    // rh 0=完全向上/180=完全向下（左右镜像）。中位是 LH=45 / RH=135。
+    // 用 10 / 170 而不是 0 / 180，避开舵机机械限位、防打齿。
+    // ============================================================
+    enum ComboPose {
+        COMBO_POSE_NONE         = 0,
+        COMBO_POSE_NEUTRAL      = 1,  // 双手回中位
+        COMBO_POSE_BOTH_DOWN    = 2,  // 双手放下
+        COMBO_POSE_BOTH_UP      = 3,  // 双手举起
+        COMBO_POSE_LEFT_UP      = 4,  // 只抬左手
+        COMBO_POSE_RIGHT_UP     = 5,  // 只抬右手
+        COMBO_POSE_LEFT_DOWN    = 6,  // 只放左手
+        COMBO_POSE_RIGHT_DOWN   = 7,  // 只放右手
+        COMBO_POSE_LEFT_UP_R_D  = 8,  // 左手上、右手下
+        COMBO_POSE_RIGHT_UP_L_D = 9   // 右手上、左手下
     };
 
     // 开机逐舵机归位间隔 kBootStaggerMs、单只走位时间 kBootServoSpeedMs
@@ -257,6 +323,93 @@ private:
         out[RIGHT_FOOT] = 90;
         out[LEFT_HAND]  = 45;
         out[RIGHT_HAND] = MirrorForRight(45);   // 135
+    }
+
+    // ============================================================
+    // 【语音组合动作】把一句中文指令里的"姿势"和"主动作"拆成两个字段，
+    // 由一次 MCP 调用同时下发，板级在一个动作单元里原子执行。
+    // ============================================================
+    static int ParseComboPose(const std::string& s) {
+        if (s == "neutral" || s == "双手回中")            return COMBO_POSE_NEUTRAL;
+        if (s == "both_down" || s == "双手放下")            return COMBO_POSE_BOTH_DOWN;
+        if (s == "both_up" || s == "双手举起")              return COMBO_POSE_BOTH_UP;
+        if (s == "left_up" || s == "抬左手")                return COMBO_POSE_LEFT_UP;
+        if (s == "right_up" || s == "抬右手")               return COMBO_POSE_RIGHT_UP;
+        if (s == "left_down" || s == "放左手")              return COMBO_POSE_LEFT_DOWN;
+        if (s == "right_down" || s == "放右手")             return COMBO_POSE_RIGHT_DOWN;
+        if (s == "left_up_right_down" || s == "左手上右手下") return COMBO_POSE_LEFT_UP_R_D;
+        if (s == "right_up_left_down" || s == "右手上左手下") return COMBO_POSE_RIGHT_UP_L_D;
+        return COMBO_POSE_NONE;
+    }
+
+    // 返回 0 = 只摆姿势不移动（stand）；-1 = 无效动作名。
+    // 覆盖常用步态/腿部动作；其余 29 个官方动作仍走 self.otto.action。
+    static int ParseComboAction(const std::string& s) {
+        if (s.empty() || s == "stand" || s == "pose" || s == "保持" || s == "不动") return 0;
+        if (s == "walk")            return ACTION_WALK;
+        if (s == "turn")            return ACTION_TURN;
+        if (s == "jump")            return ACTION_JUMP;
+        if (s == "swing")           return ACTION_SWING;
+        if (s == "moonwalk")        return ACTION_MOONWALK;
+        if (s == "bend")            return ACTION_BEND;
+        if (s == "shake_leg")       return ACTION_SHAKE_LEG;
+        if (s == "updown")          return ACTION_UPDOWN;
+        if (s == "whirlwind_leg")   return ACTION_WHIRLWIND_LEG;
+        if (s == "tiptoe_swing")    return ACTION_TIPTOE_SWING;
+        if (s == "jitter")          return ACTION_JITTER;
+        if (s == "ascending_turn")  return ACTION_ASCENDING_TURN;
+        if (s == "crusaito")        return ACTION_CRUSAITO;
+        if (s == "flapping")        return ACTION_FLAPPING;
+        if (s == "lift_left_foot")  return ACTION_LIFT_LEFT_FOOT;
+        if (s == "lift_right_foot") return ACTION_LIFT_RIGHT_FOOT;
+        return -1;
+    }
+
+    static const char* ComboPoseName(int pose) {
+        switch (pose) {
+            case COMBO_POSE_NEUTRAL:      return "双手回中";
+            case COMBO_POSE_BOTH_DOWN:    return "双手放下";
+            case COMBO_POSE_BOTH_UP:      return "双手举起";
+            case COMBO_POSE_LEFT_UP:      return "抬左手";
+            case COMBO_POSE_RIGHT_UP:     return "抬右手";
+            case COMBO_POSE_LEFT_DOWN:    return "放左手";
+            case COMBO_POSE_RIGHT_DOWN:   return "放右手";
+            case COMBO_POSE_LEFT_UP_R_D:  return "左手上右手下";
+            case COMBO_POSE_RIGHT_UP_L_D: return "右手上左手下";
+            default:                      return "不摆姿势";
+        }
+    }
+
+    // 只动手部，腿脚一律写 90（中位）。用 10/170 避开 0/180 机械限位。
+    // 与"先调 self.otto.action(hands_down) 再调 walk"的最大区别：
+    // 那两条是独立动作，中间会 Home() 把手弹回中位；这里和主动作同属
+    // 一个动作单元，Home() 只在整体结束时执行一次，姿势全程保持。
+    void ApplyComboPose(int pose, int speed_ms) {
+        if (!has_hands_) {
+            ESP_LOGW(TAG, "组合姿势：本机无手部舵机，忽略 pose（主动作照常执行）");
+            return;
+        }
+        if (pose == COMBO_POSE_NONE) return;
+
+        int target[SERVO_COUNT];
+        FillHomeAngles(target);
+        switch (pose) {
+            case COMBO_POSE_NEUTRAL:      break;                       // 已是 45/135
+            case COMBO_POSE_BOTH_DOWN:    target[LEFT_HAND] = 10;  target[RIGHT_HAND] = 170; break;
+            case COMBO_POSE_BOTH_UP:      target[LEFT_HAND] = 170; target[RIGHT_HAND] = 10;  break;
+            case COMBO_POSE_LEFT_UP:      target[LEFT_HAND] = 170; break;
+            case COMBO_POSE_RIGHT_UP:     target[RIGHT_HAND] = 10;  break;
+            case COMBO_POSE_LEFT_DOWN:    target[LEFT_HAND] = 10;  break;
+            case COMBO_POSE_RIGHT_DOWN:   target[RIGHT_HAND] = 170; break;
+            case COMBO_POSE_LEFT_UP_R_D:  target[LEFT_HAND] = 170; target[RIGHT_HAND] = 170; break;
+            case COMBO_POSE_RIGHT_UP_L_D: target[LEFT_HAND] = 10;  target[RIGHT_HAND] = 10;  break;
+            default: return;
+        }
+        otto_.SetRestState(false);              // 防后续 Home() 被 resting 早退跳过
+        SafeMoveServos(speed_ms, target, 2);   // 只动两只手 → 最短 250ms 削峰
+        vTaskDelay(pdMS_TO_TICKS(120));        // 等姿势到位再起步态，避免边摆边走
+        ESP_LOGI(TAG, "组合姿势[%s]: LH=%d RH=%d，腿脚锁 90",
+                 ComboPoseName(pose), target[LEFT_HAND], target[RIGHT_HAND]);
     }
 
     // ============================================================
@@ -413,7 +566,7 @@ private:
     // 这两个动作统一的机身侧倾基准：默认与抬脚一致（35°）。
     // ★ 想试 30°（或其它角度）只改下面这一个数，函数名里不带度数，
     //   不会再出现"定义叫 XX30、调用还写 XX35"的编译错误。
-    static constexpr int kRedLeanDeg = 32;          // 30=更稳 / 35=与抬脚一致
+    static constexpr int kRedLeanDeg = 35;          // 30=更稳 / 35=与抬脚一致
     static constexpr int kFitnessFootAuxDeg = 20;   // 健身抬起脚辅助角
 
     // 旋风腿：官方结构，只换侧倾关键帧 180/160 → (90+kRedLeanDeg)/(90+kick)
@@ -549,6 +702,10 @@ private:
 
         while (true) {
             if (xQueueReceive(controller->action_queue_, &params, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                // 【通用兜底】关机后第一条动作进来时，先把 PWM/电源恢复。
+                // 这里明确是任务上下文，vTaskDelay / MoveSingle 都安全；
+                // 正常运行时 servos_powered_=true，本句瞬间返回，零开销。
+                controller->RestoreServoPwm();
                 ESP_LOGI(TAG, "执行动作: %d", params.action_type);
                 PowerManager::PauseBatteryUpdate();  // 动作开始时暂停电量更新
                 controller->is_action_in_progress_ = true;
@@ -556,6 +713,27 @@ private:
                 // 这里刻意不调用 Otto 库的查询接口（不同版本接口不一致），
                 // 只靠自身的分支命中来判断，保证任何库版本都能编译。
                 bool produced_output = false;
+
+                // 【语音组合动作】把"姿势 + 主动作"展开成一个原子动作单元。
+                // 关键：Home() 只在 switch 之后整体执行一次，所以姿势不会被
+                // 中途归位冲掉 —— 这正是"先调 hands_down 再调 walk"这种
+                // 两次独立 MCP 调用做不出"双手放下来前进"的原因。
+                const bool is_combo = (params.action_type == ACTION_COMBO);
+                if (is_combo) {
+                    controller->ApplyComboPose(params.combo_pose, params.speed);
+                    if (params.combo_action > 0) {
+                        params.action_type = params.combo_action;   // 复用原有 case
+                        // Walk/Turn 的 amount 是"手臂摆幅"，会覆盖刚摆好的姿势。
+                        // 组合里强制 0 让手保持用户指定姿态；其它动作的
+                        // amount 是幅度/踢高，照常透传不受影响。
+                        if (params.action_type == ACTION_WALK ||
+                            params.action_type == ACTION_TURN) {
+                            params.amount = 0;
+                        }
+                    }
+                    // combo_action == 0 → 保持 ACTION_COMBO，switch 里只摆姿势
+                }
+
                 if (params.action_type == ACTION_SERVO_SEQUENCE) {
                     // 执行舵机序列（自编程）- 仅支持短键名格式
                     cJSON* json = cJSON_Parse(params.servo_sequence_json);
@@ -847,15 +1025,28 @@ private:
                     ESP_LOGI(TAG, "动作参数(官方透传): steps=%d speed=%d amount=%d(旋风%d/健身%d)",
                              steps_all, speed_all, amt_all, amt_whirl, amt_fit);
                     switch (params.action_type) {
-                        case ACTION_WALK:
-                            // amount 在这里是 arm_swing（手臂摆动），不承重，保留官方 0~170。
-                            controller->otto_.Walk(steps_all, speed_all, params.direction, amt_all);
+                        case ACTION_WALK: {
+                            // 【防重启】库函数内部连续多步，板级削峰管不到，这里单独限。
+                            // 只改"上限/下限"，不改动作形状；其余动作完全不受影响。
+                            const int ws = (steps_all > kWalkStepsPowerMax) ? kWalkStepsPowerMax : steps_all;
+                            const int wt = (speed_all < kWalkSpeedMinMs) ? kWalkSpeedMinMs : speed_all;
+                            const int wa = (amt_all > kWalkArmSwingMax) ? kWalkArmSwingMax : amt_all;
+                            ESP_LOGI(TAG, "步态电源保护: walk steps %d->%d speed %d->%d arm %d->%d",
+                                     steps_all, ws, speed_all, wt, amt_all, wa);
+                            controller->otto_.Walk(ws, wt, params.direction, wa);
                             break;
-                        case ACTION_TURN:
+                        }
+                        case ACTION_TURN: {
                             // 对齐官网：不再把 amount 除以 2、不再把 speed 抬到 900。
-                            // amount 同样是 arm_swing，保留官方 0~170。
-                            controller->otto_.Turn(steps_all, speed_all, params.direction, amt_all);
+                            // 同样套用连续步态电源上限。
+                            const int ts = (steps_all > kWalkStepsPowerMax) ? kWalkStepsPowerMax : steps_all;
+                            const int tt = (speed_all < kWalkSpeedMinMs) ? kWalkSpeedMinMs : speed_all;
+                            const int ta = (amt_all > kWalkArmSwingMax) ? kWalkArmSwingMax : amt_all;
+                            ESP_LOGI(TAG, "步态电源保护: turn steps %d->%d speed %d->%d arm %d->%d",
+                                     steps_all, ts, speed_all, tt, amt_all, ta);
+                            controller->otto_.Turn(ts, tt, params.direction, ta);
                             break;
+                        }
                         case ACTION_JUMP:
                             controller->otto_.Jump(steps_lean, speed_lean);
                             break;
@@ -932,16 +1123,24 @@ private:
                             controller->WhirlwindLegSafe(steps_all, speed_all, amt_whirl);
                             break;
                         case ACTION_HANDS_UP:
+                            // 【诊断】"说上做下"时用 WebSocket 直发复现，看这行就能
+                            // 分清是模型下发错了 action，还是板级/库内左右映射反了。
+                            ESP_LOGI(TAG, "手部动作: action=hands_up direction=%d speed=%d（上/下由动作名决定）",
+                                     params.direction, speed_all);
                             if (controller->has_hands_) {
                                 controller->otto_.HandsUp(speed_all, params.direction);
                             }
                             break;
                         case ACTION_HANDS_DOWN:
+                            ESP_LOGI(TAG, "手部动作: action=hands_down direction=%d speed=%d（上/下由动作名决定）",
+                                     params.direction, speed_all);
                             if (controller->has_hands_) {
                                 controller->otto_.HandsDown(speed_all, params.direction);
                             }
                             break;
                         case ACTION_HAND_WAVE:
+                            ESP_LOGI(TAG, "手部动作: action=hand_wave direction=%d（1左/-1右/0双手）",
+                                     params.direction);
                             if (controller->has_hands_) {
                                 controller->otto_.HandWave(params.direction);
                             }
@@ -991,6 +1190,12 @@ private:
                             // 已豁免 is_asleep_ 闸门，关机/待机态下也能调。
                             controller->ApplyTrimPose(speed_all);
                             break;
+                        case ACTION_COMBO:
+                            // 已在预处理里摆好姿势；这里是"只摆姿势不移动"(stand)。
+                            // 不做任何舵机写，避免重复触发。
+                            ESP_LOGI(TAG, "组合动作：仅保持姿势%s",
+                                     params.combo_hold ? "（不归位，等待下一条指令）" : "（本条结束后归位）");
+                            break;
                     }
                     // 【本次回退：自动归位完全回到官方原版】
                     // 官方原代码：只有 ACTION_SIT 不复位；其余动作在【队列为空】时
@@ -1001,7 +1206,15 @@ private:
                     // 唯一的例外是【红圈 3 个】：它们侧倾角度是官方硬编码、板级
                     // 改不了，只能靠"做完立刻站直"缩短歪着的时间，不让机身一路
                     // 歪着等下一个动作。只作用于这 3 个，不影响其它动作观感。
-                    if (params.action_type != ACTION_SIT) {
+                    // 【语音组合动作·hold】一句话里连着几条指令时，前面几条
+                    // 用 hold=1 保持姿势、不归位，最后一条 hold=0 收尾站直。
+                    // 库函数（尤其 Walk/Turn）内部可能写过手部，这里把姿势
+                    // 重设一次，保证"抬着右手走完还抬着"。
+                    if (is_combo && params.combo_hold) {
+                        controller->ApplyComboPose(params.combo_pose, params.speed);
+                        ESP_LOGI(TAG, "组合动作保持姿势[%s]：跳过 Home，等待下一条语音指令",
+                                 ComboPoseName(params.combo_pose));
+                    } else if (params.action_type != ACTION_SIT) {
                         // APPLY_TRIM 本身已经把 6 路写到中位，不需要再 Home 一次
                         //（Home 还可能被 resting 早退，多打一条无意义日志）。
                         if (params.action_type != ACTION_HOME &&
@@ -1041,6 +1254,14 @@ private:
                              "请检查 sequence 格式", params.action_type);
                 } else {
                     ESP_LOGI(TAG, "动作 %d 执行完成", params.action_type);
+                }
+
+                // 【维持彻底断电】关机态下的校准动作临时通了电，跑完立刻断回去，
+                // 不让"调个 trim"把整机关机状态破坏掉。
+                if (controller->is_asleep_ &&
+                    params.action_type == ACTION_APPLY_TRIM) {
+                    controller->CutServoPower();
+                    ESP_LOGI(TAG, "关机态校准收尾：舵机已重新断电，维持关机");
                 }
 
                 // 【回血时间】20ms -> 300ms。
@@ -1103,10 +1324,17 @@ private:
         // SetTrims() 只改库内变量/NVS，必须让舵机按新 trim 重新定位一次，
         // 页面写的"调整将实时应用"才成立。之前它走 ACTION_HOME，被这条闸门
         // 挡掉 → 用户看到滑块能拖、值也存了，但机器人纹丝不动，就是"调不了"。
-        // 校准必须豁免，否则关机/待机态下校准页完全失效。
-        if (is_asleep_ && action_type != ACTION_APPLY_TRIM) {
-            ESP_LOGW(TAG, "软关机中，忽略动作 %d（喊“卡卡”唤醒后再下发）", action_type);
-            return;
+        //
+        // 【本次适配彻底断电】关机时 PWM 已停，校准要动舵机就得先临时通电；
+        // 恢复动作由 ActionTask（任务上下文）统一兜底，跑完这条后再由
+        // ActionTask 尾部 CutServoPower() 断回去，关机语义不受影响。
+        if (is_asleep_) {
+            if (action_type == ACTION_APPLY_TRIM) {
+                ESP_LOGW(TAG, "关机态校准：允许临时通电，完成后会自动重新断电");
+            } else {
+                ESP_LOGW(TAG, "软关机中，忽略动作 %d（喊“卡卡”唤醒后再下发）", action_type);
+                return;
+            }
         }
 
         // 检查手部动作
@@ -1126,6 +1354,24 @@ private:
 
         OttoActionParams params = {action_type, steps, speed, direction, amount, ""};
         EnqueueOrDrop(params);   // 【修复3】不阻塞，队列满则丢最旧
+    }
+
+    // 【语音组合动作】一次入队带齐"姿势 + 主动作 + 是否保持"。
+    // 走同一个队列、同一个 ActionTask，动作之间仍有 300/450ms 回血，
+    // 不会因为组合多塞几个动作就把电源拉塌。
+    void QueueCombo(int pose, int action, int steps, int speed,
+                    int direction, int amount, int hold) {
+        if (is_asleep_) {
+            ESP_LOGW(TAG, "软关机中，忽略组合动作（喊“卡卡”唤醒后再下发）");
+            return;
+        }
+        ESP_LOGI(TAG, "组合动作: 姿势=%s 主动作=%d 步数=%d 速度=%d 方向=%d 幅度=%d hold=%d",
+                 ComboPoseName(pose), action, steps, speed, direction, amount, hold);
+        OttoActionParams params = {ACTION_COMBO, steps, speed, direction, amount, ""};
+        params.combo_pose   = pose;
+        params.combo_action = action;
+        params.combo_hold   = hold ? 1 : 0;
+        EnqueueOrDrop(params);
     }
 
     void QueueServoSequence(const char* servo_sequence_json) {
@@ -1176,6 +1422,26 @@ private:
 
 public:
     OttoController(const HardwareConfig& hw_config) {
+        // 可选高边开关：先配置为输出并合闸，再让 Otto::Init() 配置 PWM 通道。
+        // 【注意】必须用 #if 而不是运行时 if：默认值 -1 会让
+        // (1ULL << kServoPowerEnPin) 被常量折叠成 1ULL << -1，
+        // 在工程 -Werror 下报 -Wshift-count-negative 直接编译失败。
+        // 没定义 OTTO_SERVO_POWER_EN_PIN 时这段整块不参与编译。
+#if OTTO_SERVO_POWER_EN_PIN >= 0
+        {
+            gpio_config_t pwr_cfg = {};
+            pwr_cfg.pin_bit_mask = (1ULL << (OTTO_SERVO_POWER_EN_PIN));
+            pwr_cfg.mode = GPIO_MODE_OUTPUT;
+            pwr_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+            pwr_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            pwr_cfg.intr_type = GPIO_INTR_DISABLE;
+            gpio_config(&pwr_cfg);
+            gpio_set_level(kServoPowerEnPin, 1);
+            ESP_LOGI(TAG, "舵机电源开关已启用：GPIO%d（高=通电）",
+                     (int)OTTO_SERVO_POWER_EN_PIN);
+        }
+#endif
+
         otto_.Init(
             hw_config.left_leg_pin,
             hw_config.right_leg_pin,
@@ -1240,25 +1506,44 @@ public:
             QueueAction(ACTION_SWING, 1, 1200, 0, 18);
             return;
         }
+        // otto_movements.h: #define LEFT 1 / RIGHT -1，全库统一，别写反。
         ESP_LOGI(TAG, "闹钟互动：有手部舵机 → 只挥%s手（腿脚锁 90，不侧身）",
-                 direction > 0 ? "右" : "左");
+                 direction > 0 ? "左" : "右");
         // 注意 direction 必须放第 4 个槽（QueueAction 的 direction 参数），
         // 放 amount 槽会像官网旧版那样永远读到 0，左右挥手变成一模一样。
         QueueAction(ACTION_HAND_WAVE, 1, 1200, direction, 0);
     }
 
-    // ======== 软关机：舵机停在中立姿态 ========
-    // ★【修复】不再调用 otto_.DetachServos() ★
-    // 原实现 Sleep() detach、Wakeup() attach 来回切。日志里唤醒时连着 6 行
-    //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
-    // 说明 DetachServos() 只停了 PWM，GPIO 与 LEDC 通道配置仍被 LEDC reserve；
-    // 再 AttachServos() 对同一批 GPIO 二次 ledc_channel_config 就报冲突，
-    // 通道可能被置为无效 —— 这正是"唤醒后所有动作右边腿脚不动"的根源。
+    // ======== 软关机：舵机彻底断电 ========
+    // 【本次改动】按用户要求恢复"真断电"。
     //
-    // 现在关机前已由 HomeBeforeSleep() 逐位归位到中位，舵机空载保持电流很小；
-    // 这里只清队列 + 置睡眠标志，【不碰 LEDC 通道】，唤醒时 PWM 一直有效，
-    // 不需要任何 attach 恢复动作，动作立刻就能做。
-    // 屏幕背光与 MCU 才是关机后的主要功耗，这点保持电流可忽略。
+    // 历史冲突的真正原因不是 detach 本身，而是【唤醒时又 AttachServos()】：
+    // DetachServos() 只是 ledc_stop（停 PWM），LEDC 通道与 GPIO 绑定从 Init()
+    // 起一直保留；AttachServos() 却对同一批脚重新 ledc_channel_config，
+    // 于是打出 6 行 "GPIO x is not usable, maybe conflict with others"，
+    // 通道可能被置无效 —— 这才是"唤醒后右边腿脚全不动"的根源。
+    //
+    // 现在的做法：
+    //   · 关机：归位完成 → DetachServos() 停全部 PWM（可选再切 V+ 高边开关）
+    //           → 舵机失去保持力矩、不再驱动电机，等同断电
+    //   · 唤醒：绝不 AttachServos()。由 RestoreServoPwm() 逐路写一次中位角度，
+    //           库内部 ledc_set_duty + ledc_update_duty 会原样恢复 PWM 输出，
+    //           通道配置一直在，不需要二次配置，冲突自然消失
+    //   · RestoreServoPwm() 幂等，ActionTask / WakeHomeTask / HomeBeforeSleep
+    //     都会兜底调一次，已通电时瞬间返回，不会重复归位
+    // 切断舵机供电：Sleep() 与"关机态校准收尾"共用，保证任何路径都能断干净。
+    void CutServoPower() {
+        otto_.DetachServos();                 // 停 6 路 PWM，舵机失去保持力矩
+        if (kServoPowerEnPin != GPIO_NUM_NC) {
+            gpio_set_level(kServoPowerEnPin, 0);   // 可选：物理切断 V+
+        }
+        servos_powered_ = false;
+        ESP_LOGI(TAG, "舵机断电：6路PWM已停%s，无保持力矩、无驱动电流",
+                 (kServoPowerEnPin != GPIO_NUM_NC)
+                     ? "、V+已切断"
+                     : "（V+仍带电，接高边开关可物理断电）");
+    }
+
     void Sleep() {
         // 不销毁 ActionTask、不重建 action_queue_：队列和任务在构造函数里
         // 创建一次并长期存活，中途销毁会让 ActionTask 拿到野句柄。
@@ -1266,30 +1551,57 @@ public:
         is_action_in_progress_ = false;
         is_asleep_ = true;
         otto_.SetRestState(false);
-        ESP_LOGI(TAG, "软关机：舵机停在中立姿态（不 detach，唤醒后 PWM 直接可用）");
+        CutServoPower();
+        ESP_LOGI(TAG, "软关机完成：动作队列已清、舵机已彻底断电");
+    }
+
+    // ======== 恢复舵机供电 / PWM（幂等）========
+    // 关键：绝不调 AttachServos()。只用 MoveSingle 写一次中位角度，
+    // 库内部会 ledc_set_duty + ledc_update_duty，把 ledc_stop 停掉的通道
+    // 原样重新使能 —— 通道配置从 Init() 起一直在，无需二次配置。
+    // 舵机此时已在中位，几乎不转动，所以用 60ms 短间隔，不用 180ms 防浪涌。
+    void RestoreServoPwm() {
+        if (servos_powered_) return;
+
+        // 先合上 V+（若接了开关），等电源稳定再写角度，避免上电尖峰叠 PWM 起振。
+        if (kServoPowerEnPin != GPIO_NUM_NC) {
+            gpio_set_level(kServoPowerEnPin, 1);
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+
+        int home[SERVO_COUNT];
+        FillHomeAngles(home);
+        otto_.SetRestState(false);       // 后续 Home() 不会被 resting 早退跳过
+        int n = 0;
+        for (int i = 0; i < SERVO_COUNT; i++) {
+            if ((i == LEFT_HAND || i == RIGHT_HAND) && !has_hands_) continue;
+            otto_.MoveSingle(home[i], i);   // ← 这一句让该路 PWM 重新输出
+            n++;
+            vTaskDelay(pdMS_TO_TICKS(60));
+        }
+        servos_powered_ = true;
+        // 库里 IsAttached() 只是"是否走过 AttachServos()"的诊断标记，
+        // 这里刻意保持 false：不重新配置通道就不会有 GPIO 冲突，
+        // PWM 由上面每路 MoveSingle 内部的 set_duty/update_duty 恢复。
+        ESP_LOGI(TAG, "舵机已恢复通电：%d路PWM重新使能（沿用Init通道配置，未重新Attach）", n);
     }
 
     // ======== 从软关机恢复 ========
-    // ★【修复】绝不调用 otto_.AttachServos() ★
-    // 日志铁证：唤醒时连着 6 行
-    //   W ledc: GPIO 6/5/4/8/41/42 is not usable, maybe conflict with others
-    // 这 6 个正是 Init() 已配置过的舵机脚。DetachServos() 只做 ledc_stop
-    // （停 PWM），GPIO 与 LEDC 通道配置仍被 reserve；再 AttachServos() 就是
-    // 对同一批 GPIO 二次 ledc_channel_config，通道可能被置为无效 ——
-    // 结果就是"唤醒后所有动作右边腿脚不动"。
-    //
-    // 所以 Wakeup() 只做一件事：解除待机闸门（QueueAction 在 is_asleep_
-    // 时会拒绝动作）。PWM 通道一直有效，不需要任何 attach 恢复。
-    // 归位交给调用方决定：
-    //   · 语音唤醒软关机 → 再调 WakeHomeSequence() 做开机式逐位归位
-    //   · self.otto.wake / 闹钟恢复 → 只清标志即可，随后动作立刻可用
+    // 【上下文安全】Wakeup() 可能被按键回调 / 唤醒词轮询任务 / MCP 线程调用，
+    // 所以这里绝不做 vTaskDelay，也绝不碰 MoveSingle —— 那两件事一律放到
+    // ActionTask / WakeHomeTaskEntry 这类明确的任务上下文里做。
+    // 本函数只动标志和一根 GPIO（若有高边开关），轻到可在任何回调里跑。
     void Wakeup() {
         const bool was_asleep = is_asleep_;
         is_asleep_ = false;
         otto_.SetRestState(false);       // 防止后续 Home() 误判"已在归位态"
         StartActionTaskIfNeeded();       // 幂等，任务还在时什么都不做
+        if (kServoPowerEnPin != GPIO_NUM_NC) {
+            gpio_set_level(kServoPowerEnPin, 1);   // 先合上 V+，不延时
+        }
         if (was_asleep) {
-            ESP_LOGI(TAG, "舵机已从待机恢复通电（PWM 保持有效，不重复 attach）");
+            ESP_LOGI(TAG, "已从软关机恢复：待机闸门解除，PWM由随后动作恢复%s",
+                     (kServoPowerEnPin != GPIO_NUM_NC) ? "（V+已合上）" : "");
         }
     }
 
@@ -1304,6 +1616,9 @@ public:
         for (int i = 0; i < 20 && self->is_action_in_progress_; i++) {
             vTaskDelay(pdMS_TO_TICKS(50));
         }
+        // 幂等兜底：正常语音唤醒里 Wakeup() 已经恢复过，这里秒回；
+        // 若别的路径直接调了本函数（没先 Wakeup），也能先把 PWM 拉回来再归位。
+        self->RestoreServoPwm();
         self->HomeServosStaggered("唤醒");
         self->wake_home_busy_ = false;
         ESP_LOGI(TAG, "唤醒完成：屏幕已亮、6 路舵机逐位复位，达到开机效果");
@@ -1382,6 +1697,9 @@ public:
             ESP_LOGW(TAG, "舵机已在待机，跳过关机归位");
             return;
         }
+        // 0. 兜底：万一上一次异常流程里 PWM 已被停掉，先恢复再归位，
+        //    否则 MoveSingle 写不进舵机，归位会变成空转。幂等，正常路径秒回。
+        RestoreServoPwm();
         // 1. 丢掉队列里积压的动作，别让它们在归位过程中插进来
         if (action_queue_ != nullptr) {
             xQueueReset(action_queue_);
@@ -1424,8 +1742,15 @@ public:
 
         // 统一动作工具（除了舵机序列外的所有动作）
         mcp_server.AddTool("self.otto.action",
-                           "执行机器人动作。action: 动作名称；根据动作类型提供相应参数：direction: 方向，1=前进/左转，-1=后退/右转；0=左右同时"
-                           "steps: 动作步数，1-100；speed: 动作速度，250-3000，数值越小越快（本机电源下限250，低于此值自动按250执行）；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170；"
+                           "执行【单一】机器人动作。★ 若用户一句话里同时提到手部姿势和身体动作"
+                           "（如「双手放下来前进」「抬起右手来右转」），必须改用 self.otto.combo，"
+                           "不要拆成本工具的两次调用（中间会自动归位，姿势保持不住）。本工具只用于纯动作指令。"
+                           "action: 动作名称。direction 有两套语义，务必按动作类型区分："
+                           "【步态/腿部】direction: 1=前进/左转/左侧，-1=后退/右转/右侧；walk/turn 请只用 1 或 -1，不要给 0；"
+                           "【手部动作】direction: 1=左手，-1=右手，0=双手；用户没说哪只手时必须显式给 0（省略时框架默认 1，会只动左手）。"
+                           "★ 上/下由 action 名决定，绝对不要用 direction 表达上下、前后或高低。"
+                           "★ 全库 direction 统一：1=左(FORWARD/LEFT)，-1=右(BACKWARD/RIGHT)；手部动作务必显式传 direction，不要省略。"
+                           "steps: 动作步数，1-100（walk/turn 连续步态设备硬限 12 步）；speed: 动作速度，250-3000，数值越小越快（本机电源下限250，低于此值自动按250执行；walk/turn 连续步态最短350）；amount: 动作幅度，0-170；arm_swing: 手臂摆动幅度，0-170（walk/turn 硬限60）；"
                            "【幅度建议，避免机身侧倾倒下】whirlwind_leg 旋风腿 20-40(默认30，设备硬限40)；"
                            "swing/moonwalk/updown/tiptoe_swing/jitter/ascending_turn/crusaito/flapping 建议20-45(设备硬限45)；"
                            "windmill 50-90、takeoff 20-60、fitness 10-50；手臂类与 arm_swing 可到170。"
@@ -1438,7 +1763,10 @@ public:
                            "【官网动作补齐】tiptoe_swing(踮脚摇摆)、jitter(抖动)、ascending_turn(上升转身)、"
                            "crusaito(交叉步，需direction)、flapping(振翅，需direction)，均需steps/speed/amount；"
                            "固定动作：sit(坐下)、showcase(展示动作)、home(复位)；"
-                           "手部动作(需手部舵机)：hands_up(举手，需speed/direction)、hands_down(放手，需speed/direction)、hand_wave(挥手，需direction)、"
+                           "手部动作(需手部舵机)：hands_up(=手往上/抬手/举起手，需speed/direction)、hands_down(=手往下/放下手/放手，需speed/direction)、"
+                           "★ hands_up 与 hands_down 互斥：说上/抬/举只能用 hands_up，说下/放/落只能用 hands_down，不要混用；"
+                           "示例：左手往上 → action=hands_up, direction=1；右手往下 → action=hands_down, direction=-1；只说手往上、没说左右 → action=hands_up, direction=0。"
+                           "hand_wave(挥手，需direction)、"
                            "windmill(大风车，需steps/speed/amount)、takeoff(起飞，需steps/speed/amount)、fitness(健身，需steps/speed/amount)、"
                            "greeting(打招呼，需direction/steps)、shy(害羞，需direction/steps)、radio_calisthenics(广播体操)、magic_circle(爱的魔力转圈圈)",
                            PropertyList({
@@ -1596,6 +1924,71 @@ public:
                                }
                            });
 
+        // ============================================================
+        // 【语音组合动作】一句中文里同时含"手部姿势 + 身体动作"时用这个工具。
+        // 不能用两次 self.otto.action 来代替：那是两个独立动作，第一条做完
+        // 会自动 Home()，手立刻弹回中位，"双手放下来前进"就变成"手垂一下
+        // 又抬起来再走"。这里是一个原子动作单元，姿势全程保持。
+        // ============================================================
+        mcp_server.AddTool("self.otto.combo",
+                           "按【一句语音指令】同时控制手部姿势和身体动作。凡用户话里同时提到手和动作，必须优先用本工具，不要拆成两次 self.otto.action。"
+                           "pose 手部姿势：neutral(双手回中)、both_down(双手放下/手往下/放下手)、both_up(双手举起/举手)、"
+                           "left_up(抬左手/左手往上)、right_up(抬右手/右手往上)、left_down(放左手)、right_down(放右手)、"
+                           "left_up_right_down(左手上右手下)、right_up_left_down(右手上左手下)。"
+                           "action 主动作：walk(前进)、turn(转身/转弯)、jump、swing、moonwalk、bend、shake_leg、updown、"
+                           "whirlwind_leg、tiptoe_swing、jitter、ascending_turn、crusaito、flapping、lift_left_foot、lift_right_foot、"
+                           "stand(只摆姿势不移动/收尾用)。其余官方动作请用 self.otto.action。"
+                           "direction: 1=前进/左转，-1=后退/右转，与 self.otto.action 完全一致；steps/speed/amount 同原工具。"
+                           "hold: 1=做完保持姿势不归位，用于一句话里连续多条指令的【前面几条】；0=本条结束站直，【最后一条必须用0】。"
+                           "★★ 中文指令映射示例（严格照此拆解）★★"
+                           "「双手放下来前进」→ pose=both_down, action=walk, direction=1, hold=0；"
+                           "「抬起右手来右转」→ pose=right_up, action=turn, direction=-1, hold=0；"
+                           "「举着双手后退两步」→ pose=both_up, action=walk, direction=-1, steps=2, hold=0；"
+                           "「抬起左手走三步，再右转，然后把手放下」→ 连续三次调用："
+                           "① pose=left_up action=walk steps=3 hold=1；"
+                           "② pose=left_up action=turn direction=-1 hold=1；"
+                           "③ pose=both_down action=stand hold=0。"
+                           "「把双手放下来站着别动」→ pose=both_down, action=stand, hold=0。"
+                           "注意：walk/turn 的组合里手臂摆幅会强制为 0，让手严格保持 pose；其它动作的 amount 照常生效。",
+                           PropertyList({
+                               Property("pose", kPropertyTypeString, "neutral"),
+                               Property("action", kPropertyTypeString, "walk"),
+                               Property("steps", kPropertyTypeInteger, 3, 1, 100),
+                               Property("speed", kPropertyTypeInteger, 700, 250, 3000),
+                               Property("direction", kPropertyTypeInteger, 1, -1, 1),
+                               Property("amount", kPropertyTypeInteger, 30, 0, 170),
+                               Property("hold", kPropertyTypeInteger, 0, 0, 1)
+                           }),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               const std::string pose_str = properties["pose"].value<std::string>();
+                               const std::string act_str  = properties["action"].value<std::string>();
+                               const int steps     = properties["steps"].value<int>();
+                               const int speed     = properties["speed"].value<int>();
+                               const int direction = properties["direction"].value<int>();
+                               const int amount    = properties["amount"].value<int>();
+                               const int hold      = properties["hold"].value<int>();
+
+                               const int pose = ParseComboPose(pose_str);
+                               if (pose == COMBO_POSE_NONE) {
+                                   return "错误：无效的 pose。可用：neutral, both_down, both_up, left_up, right_up, "
+                                          "left_down, right_down, left_up_right_down, right_up_left_down";
+                               }
+                               const int action = ParseComboAction(act_str);
+                               if (action < 0) {
+                                   return "错误：无效的 action。常用：walk, turn, jump, swing, moonwalk, bend, "
+                                          "shake_leg, updown, whirlwind_leg, stand；复杂动作请用 self.otto.action";
+                               }
+                               if (pose != COMBO_POSE_NEUTRAL && !has_hands_) {
+                                   return "错误：本机没有手部舵机，无法摆手；请只用 pose=neutral 调 self.otto.combo，"
+                                          "或改用 self.otto.action";
+                               }
+
+                               QueueCombo(pose, action, steps, speed, direction, amount, hold);
+                               return std::string("已执行组合：") + ComboPoseName(pose) +
+                                      " + " + act_str +
+                                      (hold ? "（保持姿势，等待下一条）" : "（结束站直）");
+                           });
+
 
         // 舵机序列工具（支持分段发送，每次发送一个序列，自动排队执行）
         mcp_server.AddTool(
@@ -1656,11 +2049,12 @@ public:
                                return true;
                            });
 
-        // 【优化3】舵机待机：先逐位归位到中位，再清空动作队列进入待机。
-        // 不再 detach/attach 切换 LEDC 通道，唤醒后 PWM 直接可用。
+        // 【彻底断电】先逐位归位到中位 → 停 6 路 PWM →（可选）切断 V+ 高边开关。
+        // 唤醒时只重新写角度恢复 PWM，绝不重新 Attach，避开 LEDC 通道冲突。
         mcp_server.AddTool("self.otto.sleep",
-                           "舵机待机省电。先逐个归位到中立姿态，再清空动作队列，"
-                           "不关闭 LEDC 通道（避免唤醒后通道冲突导致舵机不动）。需调用 self.otto.wake 恢复。",
+                           "舵机彻底断电。先逐个归位到中立姿态，再停掉全部PWM输出"
+                           "（若接了舵机V+高边开关则一并切断电源），舵机不再有保持力矩、不再耗电。"
+                           "需调用 self.otto.wake 或喊唤醒词恢复通电。",
                            PropertyList(),
                            [this](const PropertyList& properties) -> ReturnValue {
                                // 【修复】原来先 QueueAction(HOME) 再 Sleep()，
@@ -1672,7 +2066,8 @@ public:
                            });
 
         mcp_server.AddTool("self.otto.wake",
-                           "舵机恢复。从 sleep 待机返回，重新下发中立角度并归位（不重复 attach）。",
+                           "舵机恢复通电。合上电源（如有高边开关）、逐路重新使能PWM并归位到中立姿态；"
+                           "不重新Attach通道，避免GPIO冲突导致舵机不动。",
                            PropertyList(),
                            [this](const PropertyList& properties) -> ReturnValue {
                                Wakeup();   // 先解除待机闸门，否则下面的动作会被 QueueAction 拦掉
@@ -1883,7 +2278,7 @@ extern "C" void OttoController_GentleWave(void) {
 }
 
 // ================================================================
-// 【优化 3】软关机：归位 → 停在中位进入待机（不 detach，通道保持有效）
+// 【彻底断电】软关机：归位 → 停 6 路 PWM →（可选）切断 V+ 高边开关
 // ================================================================
 extern "C" void OttoController_Sleep(void) {
     if (g_otto_controller == nullptr) {
@@ -1894,7 +2289,7 @@ extern "C" void OttoController_Sleep(void) {
 }
 
 // ================================================================
-// 唤醒：解除待机闸门（不 attach，PWM 通道一直有效）
+// 唤醒：合上电源 + 逐路重新使能 PWM（不 Attach，通道配置从头保留）
 // ================================================================
 extern "C" void OttoController_Wakeup(void) {
     if (g_otto_controller == nullptr) {
