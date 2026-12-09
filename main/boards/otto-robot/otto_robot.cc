@@ -1,3 +1,4 @@
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <driver/ledc.h>
 #include <driver/spi_common.h>
@@ -38,6 +39,105 @@
 #include <wifi_manager.h>
 
 #define TAG "OttoRobot"
+
+// ============================================================
+// 【人体感应 PIR】—— 引脚在 config.h 里统一配置
+// ------------------------------------------------------------
+// 本文件不写死脚号。config.h 里 #define OTTO_PIR_GPIO 14 时功能启用；
+// 想彻底关掉就把 config.h 那行改成 -1（本文件的 #ifndef 会自动兜底）。
+// 下面这套代码读的是【电平输出型】数字 PIR：有人=高电平、无人=低电平，
+// OUT 脚可直接进 ESP32 GPIO。适用 BS312 / NS312 / AM312 这类三脚数字
+// 传感器，或 HC-SR501 / SR602 成品模块。
+//
+// ✅ 已确认可用：XJX-JTD-5-PIR-2 这类【成品模块板】。
+//   裸传感器（森霸 S23-S330Y，单线串行 16 位）本身确实不能直连 GPIO，
+//   但板上的 U1（SOP-8）就是配套的 PIR 信号处理芯片（HS6601L / EC03D /
+//   BISS0001 同族），把信号解成【高低电平】了。板上还有 CDS 光敏、
+//   R/C 延时 network，正是"光控人体感应灯控制板"的标准配置。
+//   → 这类板子的 OUT 已是电平信号，本文件代码可直接用，不用写协议驱动。
+//
+// ⚠ 用之前必须实测确认 3 件事（板子 W1~W5 没标功能，不能凭猜接线）：
+//   ① 找 OUT：右上角大焊盘是 VCC(+)，找 GND 后万用表直流档逐个量
+//      W1~W5；上电静置 30~60 秒（校准期），手在探头前晃，电压在
+//      0 ↔ 3.3V 之间跳的那个就是 OUT。常亮不变的是 VCC / LED 驱动脚。
+//   ② 量电平：OUT 高电平必须 ≤3.3V。若量到 5V，先分压（如 10k+20k）
+//      或电平转换再进 GPIO —— ESP32-S3 的 IO 不耐受 5V。
+//   ③ 供电：模块 VCC 按板子要求接（常见 3~5V，部分宽压 4.5~20V），
+//      GND 必须与主板共地。接反会烧模块。
+//
+// ⚠ CDS 光控坑：这类板子通常"白天不触发、晚上才工作"（HS6601L 手册：
+//   CDS<0.5V 禁止触发，CDS>1.0V 允许）。白天桌面测试没反应，先用手
+//   遮住光敏再试；要 24 小时都感应，得按板子实际电路处理 CDS 脚。
+//   另外模块自带输出保持（常见 25~30 秒，人走后延时才拉低），所以
+//   OTTO_PIR_IDLE_SHUTDOWN_MS 要明显大于它（默认 5 分钟足够）。
+//
+// 接线（3 根线）：VCC → 电源正 / GND → 共地 / OUT → 空闲 GPIO
+//
+// ============================================================
+// 【选脚】引脚由 config.h 的 OTTO_PIR_GPIO 统一配置
+// ------------------------------------------------------------
+// ★ 本文件不写死脚号：config.h 已 #define OTTO_PIR_GPIO 14，下面的
+//   #ifndef 不会覆盖它。以后换脚只改 config.h 一处即可。
+//
+// 按你当前 config.h 的 NON_CAMERA_VERSION_CONFIG 逐条核对（AUTO 探测到
+// GPIO15/16 被功放占用后会自动跳过摄像头版，所以生效的就是这套）：
+//   0        BOOT 按键 + strapping
+//   2        ADC1_CH1（power_adc_channel；当前 charge_detect=NC 使
+//            PowerManager 被跳过，但保守禁用，防以后接电量检测）
+//   3        背光 PWM + strapping（摄像头版还是 XCLK）
+//   4/5/6/8  左脚 / 右腿 / 左腿 / 右脚舵机
+//   7        ★ 功放 LRCK (audio_i2s_spk_gpio_lrck) ← 这次冲突的脚
+//   9/10/11/12/13  SPI CLK / MOSI / LCD RST / CS / DC
+//            （旧守卫漏了 13，屏幕 DC 其实是占着的）
+//   15/16/17/18/21 功放 BCLK、DIN；麦克风 DIN、SCK、WS
+//   19/20    USB D-/D+
+//   26~37    Octal Flash / PSRAM，一律不可用
+//   38/39/41/42/43/44/45/46
+//            摄像头版背光/音频、双手舵机(41/42)、UART0(43/44)、
+//            strapping(45/46) → 两套板型都安全起见一并禁掉
+//
+// ✅ 允许：1、14、40、47、48
+//    · 40/47/48 在摄像头版被占，但无摄像头版空闲；切回摄像头版需另挑
+//    · 48 在很多 ESP32-S3 板上是板载 RGB 灯，若你的板子也是就别用
+// ✅ 当前 config.h 用 14：无摄像头版完全空闲、非 strapping、不在
+//    Flash/PSRAM 区间；GPIO14 只在 CAMERA_D1 宏里出现，AUTO 探测
+//    也只碰 15/16，不会动它。
+//
+// 下方守卫在编译期直接拦住已知冲突脚，避免"编译过了、但功放哑了 /
+// PIR 一直读到有人"这种最难查的情况。
+// ============================================================
+#ifndef OTTO_PIR_GPIO
+#define OTTO_PIR_GPIO (-1)         // config.h 未定义时才兜底禁用
+#endif
+// ★ 填【纯数字】（例如 14），不要写 GPIO_NUM_14 这类枚举：预处理阶段
+//   不认识枚举名，会把它当成 0，导致 #if 判断和引脚掩码全错。
+#if OTTO_PIR_GPIO >= 0
+#if OTTO_PIR_GPIO == 7
+#error "OTTO_PIR_GPIO=7 撞上无摄像头版功放 LRCK (audio_i2s_spk_gpio_lrck)，功放会哑，请改用 GPIO14"
+#elif OTTO_PIR_GPIO == 0 || OTTO_PIR_GPIO == 2 || OTTO_PIR_GPIO == 3 ||  \
+      OTTO_PIR_GPIO == 4 || OTTO_PIR_GPIO == 5 || OTTO_PIR_GPIO == 6 ||  \
+      OTTO_PIR_GPIO == 8 || OTTO_PIR_GPIO == 9 || OTTO_PIR_GPIO == 10 || \
+      OTTO_PIR_GPIO == 11 || OTTO_PIR_GPIO == 12 || OTTO_PIR_GPIO == 13 || \
+      OTTO_PIR_GPIO == 15 || OTTO_PIR_GPIO == 16 || OTTO_PIR_GPIO == 17 || \
+      OTTO_PIR_GPIO == 18 || OTTO_PIR_GPIO == 19 || OTTO_PIR_GPIO == 20 || \
+      OTTO_PIR_GPIO == 21 || OTTO_PIR_GPIO == 38 || OTTO_PIR_GPIO == 39 || \
+      OTTO_PIR_GPIO == 41 || OTTO_PIR_GPIO == 42 || OTTO_PIR_GPIO == 43 || \
+      OTTO_PIR_GPIO == 44 || OTTO_PIR_GPIO == 45 || OTTO_PIR_GPIO == 46 || \
+      (OTTO_PIR_GPIO >= 26 && OTTO_PIR_GPIO <= 37)
+#error "OTTO_PIR_GPIO 撞上板载外设（舵机/功放/麦克风/屏幕/USB/Flash/PSRAM/strapping），见上方占用表；推荐 GPIO14"
+#endif
+// 若以后把 OTTO_HARDWARE_VERSION 显式改成摄像头版，GPIO14 就成了
+// CAMERA_D1，得给 PIR 另挑脚（或把 OTTO_PIR_GPIO 设回 -1 关掉）。
+#if OTTO_HARDWARE_VERSION == OTTO_VERSION_CAMERA && OTTO_PIR_GPIO == 14
+#error "摄像头版 GPIO14 是 CAMERA_D1，与人体感应冲突；请改 OTTO_PIR_GPIO 或关闭人体感应"
+#endif
+#endif
+#ifndef OTTO_PIR_ACTIVE_HIGH
+#define OTTO_PIR_ACTIVE_HIGH 1     // 1=有人输出高电平（绝大多数模块）；0=低电平有效
+#endif
+#ifndef OTTO_PIR_IDLE_SHUTDOWN_MS
+#define OTTO_PIR_IDLE_SHUTDOWN_MS 300000   // 无人多久自动软关机；0=只唤醒、不自动关
+#endif
 
 // ============================================================
 // 【内嵌闹钟提示音】16kHz 单声道 Ogg/Opus，与框架 assets 里 OGG_* 资源同格式。
@@ -413,9 +513,10 @@ static const uint8_t kAlarmToneCare[] = {
 //      按语义挑一段，交给 Application::PlaySound(std::string_view)。
 //      这正是框架播 OGG_* 提示音的标准通路（ogg_demuxer → opus 解码）。
 //      旋律不是「你好呀，我的朋友」，也不是「在登录面板添加设备」。
-//   ③ 编译期按优先级自动选择发声入口：
-//        4 参数 Alert(...) → 单独 PlaySound(...) → 纯屏幕（打日志）
-//      任何固件版本都能编过。
+//   ③ 编译期三级自动选择发声入口（int > long > ...）：
+//        4参数Alert(string) → PlaySound(string/string_view) → 纯屏幕
+//      tone 统一用 std::string：既能绑 const std::string&，也能隐式转
+//      string_view；任何固件版本都能编过且不会静默回退。
 //   ④ 想用【真人语音念出中文】：把录好的 OGG 放进 assets，
 //      在 config.h 定义 OTTO_ALARM_OGG（Lang::Sounds 里的常量名），
 //      代码会自动优先播它，屏幕文字仍显示完整话术。
@@ -430,28 +531,41 @@ static const uint8_t kAlarmToneCare[] = {
 #endif
 
 // ===== 编译期探测发声入口（依赖类型 T，SFINAE 生效）=====
-// 用重载优先级 int > long > ... 做分发，不写死任何一种签名。
+// 【本次修复】tone 从 std::string_view 改为 const std::string&。
+// 原因：小智框架多数版本里 Alert/PlaySound 的第 4/1 参是 const std::string&，
+// 而 std::string_view -> std::string 在 C++17 是【explicit】构造，不能隐式转换。
+// 上一版传 string_view，导致下面所有 decltype 探测统统替换失败，落到最后的
+// "..." 空实现 —— 屏幕有字、喇叭静音，正是"闹钟没有声音"的根因。
+// std::string 则两头通吃：既能绑定 const std::string&，也能隐式转 string_view。
+//
+// 【优先级注意】只能用 int > long > ... 三级：int→long 与 int→long long
+// 是同等级标准转换，再加一档会 ambiguous（实测编译报二义）。因为 std::string
+// 本身就能隐式转 string_view，PlaySound 一档即可同时覆盖两种签名，无需第四档。
+// 旧框架(2参数Alert) / 新框架(4参数Alert) / 只有 PlaySound 的版本都能命中。
 template <typename T>
 static auto OttoEmitAlarm(T& app, const char* status, const char* msg,
-                          std::string_view tone, int)
+                          const std::string& tone, int)
     -> decltype((void)std::declval<T&>().Alert(status, msg, "neutral", tone), void()) {
-    // 4 参数 Alert：内部会 ResetDecoder + PlaySound，是框架标准通路
+    // 梯队0：4 参数 Alert，内部会 ResetDecoder + PlaySound，是框架标准通路
     app.Alert(status, msg, "neutral", tone);
     ESP_LOGI(TAG, "闹钟经 Alert(4参数) 显示文字并播放提示音");
 }
 
 template <typename T>
 static auto OttoEmitAlarm(T& app, const char* status, const char* msg,
-                          std::string_view tone, long)
+                          const std::string& tone, long)
     -> decltype((void)std::declval<T&>().PlaySound(tone), void()) {
     (void)status;
     (void)msg;
+    // 梯队1：PlaySound —— tone 是 std::string，既能绑 const std::string&，
+    // 也能隐式转 std::string_view，所以这一档就覆盖了框架的两种签名。
     app.PlaySound(tone);
     ESP_LOGI(TAG, "闹钟经 PlaySound 播放提示音（屏幕文字已单独设置）");
 }
 
 template <typename T>
-static void OttoEmitAlarm(T&, const char*, const char*, std::string_view, ...) {
+static void OttoEmitAlarm(T&, const char*, const char*, const std::string&, ...) {
+    // 梯队2：确实找不到任何发声接口，只留屏幕文字（打醒目日志便于排查）
     ESP_LOGW(TAG, "此固件版本无 Alert/PlaySound 可用，闹钟仅屏幕文字");
 }
 
@@ -517,6 +631,15 @@ private:
     // 就会漏掉"有回应却一直黑屏"。此标志仅由 TurnScreenOn/Off 与关机序列维护。
     // 用默认成员初始化（不进初始化列表），避免 -Werror=reorder。
     bool backlight_dimmed_ = false;
+
+    // ===== 人体感应（PIR）状态 =====
+    // 一律用类内默认初始化、不进构造函数初始化列表：工程开着 -Werror，
+    // 初始化列表顺序与成员声明顺序不一致会直接报 -Wreorder 编译失败。
+    TaskHandle_t pir_task_handle_ = nullptr;
+    volatile bool pir_present_ = false;
+    int64_t pir_last_seen_us_ = 0;
+    static constexpr int kPirPollMs   = 200;    // 轮询周期
+    static constexpr int kPirWarmupMs = 30000;  // PIR 上电稳定期（需校准，别马上动作）
     // 关机序列（归位 → 关屏 → 下电）是否正在跑。用于挡住模型连说两次"关机"
     // 导致起两个任务同时抢舵机。默认成员初始化，不进初始化列表。
     bool shutdown_in_progress_ = false;
@@ -1132,9 +1255,9 @@ public:
             display_->SetChatMessage("system", "我在，正在复位...");
         }
 
-        // 3. 【按需求】舵机恢复"通电"并走开机式逐位归位
-        //    Wakeup() 先解除待机闸门（关机期间 QueueAction 会拒绝所有动作，
-        //    舵机确实不动，等同断电）；WakeHomeSequence() 再起独立任务把
+        // 3. 【按需求】舵机恢复供电并走开机式逐位归位
+        //    Wakeup() 合上电源、逐路重新使能 PWM（绝不重新 Attach，
+        //    避开 GPIO/LEDC 冲突）；WakeHomeSequence() 再起独立任务把
         //    6 个舵机逐个错峰拉回中立姿态 —— 和开机阶段三完全一样，
         //    视觉/体感就是"重新开机"，而不是简单地弹一下。
         OttoController_Wakeup();
@@ -1236,9 +1359,12 @@ private:
 
     // 按播报话术挑一段语义旋律（起床=明亮四音 / 上班会议=紧凑两音 /
     // 吃药吃饭休息=柔和下行 / 其它=三音上行）。全部是纯音调，无不相干人声。
-    static std::string_view PickAlarmTone(const std::string& s) {
+    // 【本次修复】返回 std::string 而不是 string_view：二进制 OGG 里含 0 字节，
+    // 必须用 (指针, 长度) 构造；std::string 又能同时匹配框架的
+    // const std::string& 和 std::string_view 两种发声接口，不会再静音。
+    static std::string PickAlarmTone(const std::string& s) {
         auto has = [&s](const char* kw) { return s.find(kw) != std::string::npos; };
-#define OTTO_TONE(arr) std::string_view(reinterpret_cast<const char*>(arr), sizeof(arr))
+#define OTTO_TONE(arr) std::string(reinterpret_cast<const char*>(arr), sizeof(arr))
         if (has("起床") || has("早起") || has("醒来")) {
             return OTTO_TONE(kAlarmToneWake);
         }
@@ -1270,12 +1396,14 @@ private:
 
 #if OTTO_ALARM_TTS
 #if defined(OTTO_ALARM_OGG)
-        // 【真正念出中文】你把录好的中文语音 OGG 放进 assets、
-        // 在 config.h 定义 OTTO_ALARM_OGG 后，这里会优先播人声。
-        Application::GetInstance().PlaySound(OTTO_ALARM_OGG);
-        ESP_LOGI(TAG, "闹钟本地人声已播放: %s", speech.c_str());
+        // 【真正念出中文】把录好的中文语音 OGG 放进 assets、在 config.h 定义
+        // OTTO_ALARM_OGG 后优先播人声。同样走四梯队分发，不再直接调 PlaySound，
+        // 免得"某个版本的 PlaySound 签名对不上"导致这一分支编译失败或静音。
+        const std::string voice(OTTO_ALARM_OGG);
+        OttoEmitAlarm(Application::GetInstance(), "闹钟", speech.c_str(), voice, 0);
+        ESP_LOGI(TAG, "闹钟本地人声已请求: %s", speech.c_str());
 #else
-        const std::string_view tone = PickAlarmTone(speech);
+        const std::string tone = PickAlarmTone(speech);
         OttoEmitAlarm(Application::GetInstance(), "闹钟", speech.c_str(), tone, 0);
         ESP_LOGI(TAG, "闹钟提示音已请求: %s（%u 字节 Ogg/Opus 语义旋律）",
                  speech.c_str(), (unsigned)tone.size());
@@ -1298,7 +1426,7 @@ private:
         if (screen_off_ || backlight_dimmed_) {
             TurnScreenOn();
             OttoController_Wakeup();
-            ESP_LOGI(TAG, "闹钟在软关机态触发：已亮屏并恢复舵机，开始播报");
+            ESP_LOGI(TAG, "闹钟在软关机态触发：已亮屏并恢复舵机供电，开始播报");
         }
 
         alarm_round_++;
@@ -1412,6 +1540,102 @@ private:
     }
 
     // ============================================================
+    // 【人体感应 PIR】轮询任务（OTTO_PIR_GPIO < 0 时整段不编译）
+    // ------------------------------------------------------------
+    // 不用 GPIO 中断：PIR 输出本身有毛刺，中断里还要处理唤醒/关机这些
+    // 重操作容易出竞态。200ms 轮询 + 连续两次一致才认（约 400ms 去抖），
+    // 足够灵敏也更稳。
+    //
+    // 行为：
+    //   · 有人（上升沿）且当前黑屏 → WakeUpFromSoftShutdown() 亮屏+舵机复位
+    //   · 有人（上升沿）且已亮屏 → 只换一个表情，不写 system 文字
+    //     （配网/激活页用的是 system 通道，写了会被冲掉）
+    //   · 有人持续在场 → 一直刷新计时，绝不自动关机
+    //   · 无人超过 OTTO_PIR_IDLE_SHUTDOWN_MS → 自动软关机（可设 0 关闭）
+    // ============================================================
+#if OTTO_PIR_GPIO >= 0
+    static bool PirReadRaw() {
+        const int lv = gpio_get_level((gpio_num_t)OTTO_PIR_GPIO);
+        return OTTO_PIR_ACTIVE_HIGH ? (lv == 1) : (lv == 0);
+    }
+
+    static void PirPollTask(void* arg) {
+        OttoRobot* self = static_cast<OttoRobot*>(arg);
+
+        gpio_config_t cfg = {};
+        cfg.pin_bit_mask = (1ULL << OTTO_PIR_GPIO);
+        cfg.mode = GPIO_MODE_INPUT;
+        cfg.pull_up_en   = OTTO_PIR_ACTIVE_HIGH ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE;
+        cfg.pull_down_en = OTTO_PIR_ACTIVE_HIGH ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
+        cfg.intr_type = GPIO_INTR_DISABLE;
+        if (gpio_config(&cfg) != ESP_OK) {
+            ESP_LOGE(TAG, "人体感应 GPIO%d 配置失败，功能关闭", OTTO_PIR_GPIO);
+            vTaskDelete(NULL);
+            return;
+        }
+
+        const int64_t start_us = esp_timer_get_time();
+        bool stable = PirReadRaw();   // 去抖基准
+        bool last = stable;
+        bool warmup_done = false;
+        self->pir_last_seen_us_ = start_us;
+        ESP_LOGI(TAG, "人体感应任务启动: GPIO%d，稳定期 %d 秒", OTTO_PIR_GPIO,
+                 kPirWarmupMs / 1000);
+
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(kPirPollMs));
+
+            const bool raw = PirReadRaw();
+            if (raw != stable) {       // 连续两次采样一致才认，滤毛刺
+                stable = raw;
+                continue;
+            }
+            const int64_t now_us = esp_timer_get_time();
+
+            if (!warmup_done) {
+                if (now_us - start_us < (int64_t)kPirWarmupMs * 1000) continue;
+                warmup_done = true;
+                self->pir_last_seen_us_ = now_us;   // 稳定期结束，重新起算
+                // 首次调试用：把原始电平一起打出来。若这里恒为 1（一直"有人"）
+                // 或恒为 0（怎么晃都没反应），多半是 OUT 脚找错、接了 VCC/GND，
+                // 或 OTTO_PIR_ACTIVE_HIGH 设反了；对照万用表结果即可定位。
+                ESP_LOGI(TAG,
+                         "人体感应稳定期结束，开始正常检测：GPIO%d 原始电平=%d，判定%s",
+                         OTTO_PIR_GPIO, gpio_get_level((gpio_num_t)OTTO_PIR_GPIO),
+                         stable ? "有人" : "无人");
+            }
+
+            self->pir_present_ = stable;
+            if (stable) self->pir_last_seen_us_ = now_us;
+
+            const bool off = self->screen_off_ || self->backlight_dimmed_;
+
+            if (stable && !last) {
+                // 有人：上升沿只触发一次
+                if (off) {
+                    ESP_LOGI(TAG, "人体感应：检测到有人，从软关机唤醒并亮屏");
+                    self->WakeUpFromSoftShutdown();
+                } else if (self->display_ != nullptr) {
+                    self->SafeEmotion("happy");   // 不写 system 文字，保护配网/激活页
+                }
+            }
+            last = stable;
+
+            // 无人超时 → 自动软关机。有人在场、关机进行中、已黑屏时都不触发。
+            if (!stable && OTTO_PIR_IDLE_SHUTDOWN_MS > 0 && !off &&
+                !self->shutdown_in_progress_ &&
+                now_us - self->pir_last_seen_us_ >=
+                    (int64_t)OTTO_PIR_IDLE_SHUTDOWN_MS * 1000) {
+                ESP_LOGI(TAG, "人体感应：无人超过 %d 秒，自动软关机",
+                         OTTO_PIR_IDLE_SHUTDOWN_MS / 1000);
+                self->EnterSoftShutdown();
+                self->pir_last_seen_us_ = now_us;   // 防关机序列里反复触发
+            }
+        }
+    }
+#endif
+
+    // ============================================================
     // MCP 工具注册
     // ============================================================
     void InitializeCustomMcpTools() {
@@ -1476,18 +1700,34 @@ private:
                 // "好的，我的朋友"这类多余的话。本机不播任何关机提示音。
                 return ReturnValue("");
             });
+
+        // 3. 人体感应状态（没接 PIR 时返回 enabled:false，方便判断有没有生效）
+        mcp_server.AddTool(
+            "self.presence.get_status",
+            "查询人体感应（PIR）是否启用、当前是否检测到人",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+#if OTTO_PIR_GPIO >= 0
+                return ReturnValue(pir_present_
+                                       ? "{\"enabled\":true,\"present\":true}"
+                                       : "{\"enabled\":true,\"present\":false}");
+#else
+                return ReturnValue("{\"enabled\":false,\"present\":false}");
+#endif
+            });
     }
 
     // ============================================================
-    // 【优化 3】软关机：逐位归位 → 关屏 → 待机，只留语音唤醒
-    // MCU 与 I2S 麦克风全程不停，所以唤醒词随时可用；
-    // 主要省下的是屏幕背光功耗。舵机停在中位（空载保持电流很小），
-    // 【不 detach】：避免唤醒时重复 attach 触发 ledc 通道冲突、舵机不出力。
+    // 【彻底断电软关机】逐位归位 → 关屏 → 停 6 路 PWM（可选切断 V+）
+    // MCU 与 I2S 麦克风全程不停，所以「卡卡」语音唤醒随时可用；
+    // 省下的是屏幕背光 + 全部舵机驱动/保持电流。
+    // 唤醒时只重新写角度恢复 PWM，绝不重新 attach，避开 LEDC 通道冲突。
     //
     // 【关机修复】顺序原先是反的：EnterSoftShutdown() 同步就把背光调 0，
     // 后台任务 600ms 后直接收尾，舵机停在最后一个动作的任意姿态
     // —— 用户看到的就是"还没逐个复位就关了屏幕"。
-    // 现在严格三段：亮屏显示"正在归位..." → 逐舵机错峰归位（阻塞）→ 关屏 → 待机。
+    // 现在严格三段：亮屏显示"正在归位..." → 逐舵机错峰归位（阻塞）
+    //              → 关屏 → 舵机彻底断电。
     // ============================================================
     // 关机任务入口（static：符合 TaskFunction_t 的 C 签名）
     static void ShutdownPowerDownTask(void* arg) {
@@ -1520,12 +1760,13 @@ private:
         self->TurnScreenOff();
         ESP_LOGI(TAG, "舵机全部归位完成，屏幕已关");
 
-        // ③ 最后进入待机（不 detach，LEDC 通道保持有效）
+        // ③ 最后彻底断电：停掉 6 路 PWM（若接了 V+ 高边开关则一并切断）。
+        //    归位已在 ① 完成，这里断电不会让舵机停在半路姿态。
         OttoController_Sleep();
         self->shutdown_in_progress_ = false;
         // 不再额外续抑制：黑屏完成后即可喊「卡卡」唤醒。
         // 状态回落已由"非活跃→活跃"判据排除，不会再误判成唤醒。
-        ESP_LOGI(TAG, "软关机完成：舵机已归位待机、屏幕已关，等待语音唤醒");
+        ESP_LOGI(TAG, "软关机完成：6路舵机已归位并断电、屏幕已关，等待语音唤醒");
     }
 
     void EnterSoftShutdown() {
@@ -1565,7 +1806,7 @@ private:
         }
         ESP_LOGI(TAG, "关机已开始：闹钟已停、动作队列已清，屏幕保持亮起等待舵机逐位归位");
 
-        // 4. 后台任务：逐位归位 → 关屏 → 待机。
+        // 4. 后台任务：逐位归位 → 关屏 → 舵机彻底断电。
         //    归位约 1.5 秒，不能卡住 MCP 调用线程（否则语音回话都播不出来）。
         // 【修复】不用捕获 lambda：捕获了 this 的 lambda 无法转成 TaskFunction_t
         // （它要求纯 C 函数指针 void(*)(void*)），会报
@@ -1726,6 +1967,16 @@ public:
         xTaskCreate(BootFinishTask, "otto_boot", 4096, this, 3, nullptr);
         // 语音唤醒板级反馈：黑屏态强制亮屏、断网态给本地提示音
         xTaskCreate(WakeWordFeedbackTask, "otto_wake_fb", 2048, this, 2, nullptr);
+
+        // 人体感应：没配置 GPIO 时整段不编译、不碰任何引脚，零冲突
+#if OTTO_PIR_GPIO >= 0
+        xTaskCreate(&OttoRobot::PirPollTask, "otto_pir", 2048, this, 2, &pir_task_handle_);
+        ESP_LOGI(TAG, "人体感应已启用: GPIO%d，%s电平有效，无人%d秒自动关机",
+                 OTTO_PIR_GPIO, OTTO_PIR_ACTIVE_HIGH ? "高" : "低",
+                 OTTO_PIR_IDLE_SHUTDOWN_MS / 1000);
+#else
+        ESP_LOGI(TAG, "人体感应未启用（OTTO_PIR_GPIO 未配置，功能默认关闭）");
+#endif
     }
 
     // ★ 表情安全封装 ★
