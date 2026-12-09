@@ -67,7 +67,7 @@ static constexpr gpio_num_t kServoPowerEnPin =
 //   ④ 每个动作收尾 Home() 时临时限速 90，回完立刻恢复 130
 //   ⑤ 序列振荡器对称限幅 + 周期/周期数下限
 // ============================================================
-static const int kServoLimitDegPerSec = 100;
+static const int kServoLimitDegPerSec = 110;
 static const int kHomeLimitDegPerSec = 90;    // 归位时临时降速，压住 6 路同时回中的浪涌
 static const int kMinMoveMs          = 250;   // 任何一次 MoveServos 的最短走位时间
 static const int kMultiServoMoveMs   = 420;   // ≥3 路同时大位移时的最短时间
@@ -330,22 +330,37 @@ private:
     // 由一次 MCP 调用同时下发，板级在一个动作单元里原子执行。
     // ============================================================
     static int ParseComboPose(const std::string& s) {
-        if (s == "neutral" || s == "双手回中")            return COMBO_POSE_NEUTRAL;
-        if (s == "both_down" || s == "双手放下")            return COMBO_POSE_BOTH_DOWN;
-        if (s == "both_up" || s == "双手举起")              return COMBO_POSE_BOTH_UP;
-        if (s == "left_up" || s == "抬左手")                return COMBO_POSE_LEFT_UP;
-        if (s == "right_up" || s == "抬右手")               return COMBO_POSE_RIGHT_UP;
-        if (s == "left_down" || s == "放左手")              return COMBO_POSE_LEFT_DOWN;
-        if (s == "right_down" || s == "放右手")             return COMBO_POSE_RIGHT_DOWN;
-        if (s == "left_up_right_down" || s == "左手上右手下") return COMBO_POSE_LEFT_UP_R_D;
-        if (s == "right_up_left_down" || s == "右手上左手下") return COMBO_POSE_RIGHT_UP_L_D;
+        if (s == "neutral" || s == "双手回中" || s == "回中" || s == "手放平")
+            return COMBO_POSE_NEUTRAL;
+        if (s == "both_down" || s == "双手放下" || s == "放下双手" || s == "手放下" ||
+            s == "手往下" || s == "双手往下" || s == "放下手")
+            return COMBO_POSE_BOTH_DOWN;
+        if (s == "both_up" || s == "双手举起" || s == "举起双手" || s == "举手" ||
+            s == "双手往上" || s == "手往上" || s == "双手举起来")
+            return COMBO_POSE_BOTH_UP;
+        if (s == "left_up" || s == "抬左手" || s == "抬起左手" || s == "左手往上" ||
+            s == "举左手" || s == "左手举起来")
+            return COMBO_POSE_LEFT_UP;
+        if (s == "right_up" || s == "抬右手" || s == "抬起右手" || s == "右手往上" ||
+            s == "举右手" || s == "右手举起来")
+            return COMBO_POSE_RIGHT_UP;
+        if (s == "left_down" || s == "放左手" || s == "放下左手" || s == "左手往下")
+            return COMBO_POSE_LEFT_DOWN;
+        if (s == "right_down" || s == "放右手" || s == "放下右手" || s == "右手往下")
+            return COMBO_POSE_RIGHT_DOWN;
+        if (s == "left_up_right_down" || s == "左手上右手下" || s == "抬左手放右手")
+            return COMBO_POSE_LEFT_UP_R_D;
+        if (s == "right_up_left_down" || s == "右手上左手下" || s == "抬右手放左手")
+            return COMBO_POSE_RIGHT_UP_L_D;
         return COMBO_POSE_NONE;
     }
 
     // 返回 0 = 只摆姿势不移动（stand）；-1 = 无效动作名。
     // 覆盖常用步态/腿部动作；其余 29 个官方动作仍走 self.otto.action。
     static int ParseComboAction(const std::string& s) {
-        if (s.empty() || s == "stand" || s == "pose" || s == "保持" || s == "不动") return 0;
+        if (s.empty() || s == "stand" || s == "pose" || s == "保持" || s == "不动" ||
+            s == "站着别动" || s == "站好" || s == "别动" || s == "停")
+            return 0;
         if (s == "walk")            return ACTION_WALK;
         if (s == "turn")            return ACTION_TURN;
         if (s == "jump")            return ACTION_JUMP;
@@ -381,15 +396,27 @@ private:
     }
 
     // 只动手部，腿脚一律写 90（中位）。用 10/170 避开 0/180 机械限位。
-    // 与"先调 self.otto.action(hands_down) 再调 walk"的最大区别：
-    // 那两条是独立动作，中间会 Home() 把手弹回中位；这里和主动作同属
-    // 一个动作单元，Home() 只在整体结束时执行一次，姿势全程保持。
+    //
+    // 【拿到库源码后的关键修正】原来只靠"一个动作单元里不 Home"来保持姿势，
+    // 是不够的：otto_movements.cc 里 Walk/Turn 等 Execute 系动作会
+    // OscillateServos → SetO(手部中心) + Refresh，即使 amount=0 也会把
+    // 手强制拉回 45/135；MoveServos 系动作同样写全 6 路。也就是说
+    // "先摆手、再走"时手在起步态第一帧就被库覆盖了。
+    //
+    // 现在改为：摆到位后调 Otto::SetHandPoseLock(lh, rh)，库层会在
+    // MoveServos / OscillateServos / Home 三条写舵机的必经之路上
+    // 强制把手锁在指定角（振幅 0、中心=锁定角）。于是【所有 24 个官方动作】
+    // 都能叠加任意手部姿势，不用复刻任何轨迹。锁在动作单元结束时解除。
     void ApplyComboPose(int pose, int speed_ms) {
         if (!has_hands_) {
             ESP_LOGW(TAG, "组合姿势：本机无手部舵机，忽略 pose（主动作照常执行）");
+            otto_.ClearHandPoseLock();
             return;
         }
-        if (pose == COMBO_POSE_NONE) return;
+        if (pose == COMBO_POSE_NONE) {
+            otto_.ClearHandPoseLock();
+            return;
+        }
 
         int target[SERVO_COUNT];
         FillHomeAngles(target);
@@ -405,10 +432,14 @@ private:
             case COMBO_POSE_RIGHT_UP_L_D: target[LEFT_HAND] = 10;  target[RIGHT_HAND] = 10;  break;
             default: return;
         }
+        // 顺序很重要：先清锁再摆位（否则 MoveServos 会把目标角覆写成旧锁定值），
+        // 摆到位后再上锁，后续所有官方动作都动不了这双手。
+        otto_.ClearHandPoseLock();
         otto_.SetRestState(false);              // 防后续 Home() 被 resting 早退跳过
         SafeMoveServos(speed_ms, target, 2);   // 只动两只手 → 最短 250ms 削峰
         vTaskDelay(pdMS_TO_TICKS(120));        // 等姿势到位再起步态，避免边摆边走
-        ESP_LOGI(TAG, "组合姿势[%s]: LH=%d RH=%d，腿脚锁 90",
+        otto_.SetHandPoseLock(target[LEFT_HAND], target[RIGHT_HAND]);
+        ESP_LOGI(TAG, "组合姿势[%s]: LH=%d RH=%d 已锁定，腿脚锁 90；后续官方动作不改手",
                  ComboPoseName(pose), target[LEFT_HAND], target[RIGHT_HAND]);
     }
 
@@ -715,17 +746,25 @@ private:
                 bool produced_output = false;
 
                 // 【语音组合动作】把"姿势 + 主动作"展开成一个原子动作单元。
-                // 关键：Home() 只在 switch 之后整体执行一次，所以姿势不会被
-                // 中途归位冲掉 —— 这正是"先调 hands_down 再调 walk"这种
-                // 两次独立 MCP 调用做不出"双手放下来前进"的原因。
+                // 关键：库层手部锁定 + Home() 只在 switch 之后整体执行一次，
+                // 所以姿势不会被中途归位冲掉 —— 这正是"先调 hands_down
+                // 再调 walk"这种两次独立 MCP 调用做不出"双手放下来前进"的原因。
                 const bool is_combo = (params.action_type == ACTION_COMBO);
+
+                // 【全局防线】任何非 combo 动作（含闹钟挥手、开机归位、
+                // self.otto.action 的手部动作）执行前必须解除锁定，否则
+                // HandsUp / HandWave / 校准全都会失效。combo 的 hold=1
+                // 链里下一条仍是 combo，锁不会被这条清掉。
+                if (!is_combo) {
+                    controller->otto_.ClearHandPoseLock();
+                }
                 if (is_combo) {
                     controller->ApplyComboPose(params.combo_pose, params.speed);
                     if (params.combo_action > 0) {
                         params.action_type = params.combo_action;   // 复用原有 case
-                        // Walk/Turn 的 amount 是"手臂摆幅"，会覆盖刚摆好的姿势。
-                        // 组合里强制 0 让手保持用户指定姿态；其它动作的
-                        // amount 是幅度/踢高，照常透传不受影响。
+                        // Walk/Turn 的 amount 是"手臂摆幅"。库层锁定已经把
+                        // 手部振幅强制置 0，这里再归 0 是双保险，避免
+                        // 不同库版本把 amount 用在别处。
                         if (params.action_type == ACTION_WALK ||
                             params.action_type == ACTION_TURN) {
                             params.amount = 0;
@@ -1208,13 +1247,20 @@ private:
                     // 歪着等下一个动作。只作用于这 3 个，不影响其它动作观感。
                     // 【语音组合动作·hold】一句话里连着几条指令时，前面几条
                     // 用 hold=1 保持姿势、不归位，最后一条 hold=0 收尾站直。
-                    // 库函数（尤其 Walk/Turn）内部可能写过手部，这里把姿势
-                    // 重设一次，保证"抬着右手走完还抬着"。
+                    // 库层锁定已保证整个动作过程手部不被覆盖，这里只需把
+                    // 姿势重设一次（同时重新上锁）即可衔接下一段。
                     if (is_combo && params.combo_hold) {
                         controller->ApplyComboPose(params.combo_pose, params.speed);
                         ESP_LOGI(TAG, "组合动作保持姿势[%s]：跳过 Home，等待下一条语音指令",
                                  ComboPoseName(params.combo_pose));
                     } else if (params.action_type != ACTION_SIT) {
+                        // 【收尾解锁】最后一段必须解除库层锁定，否则 Home()
+                        // 会把 homes[LH/RH] 取成锁定角，手永远回不了中位，
+                        // 而且后续 HandsUp / 闹钟挥手也会一直被锁住。
+                        if (is_combo) {
+                            controller->otto_.ClearHandPoseLock();
+                            ESP_LOGI(TAG, "组合动作收尾：手部锁定已解除，准备归位站直");
+                        }
                         // APPLY_TRIM 本身已经把 6 路写到中位，不需要再 Home 一次
                         //（Home 还可能被 resting 早退，多打一条无意义日志）。
                         if (params.action_type != ACTION_HOME &&
@@ -1234,7 +1280,14 @@ private:
                                 // 的浪涌点。临时降到 90°/s 把峰值压住，回完立刻恢复 130，
                                 // 动作本身的轨迹与速度一点不变。
                                 controller->otto_.EnableServoLimit(kHomeLimitDegPerSec);
-                                controller->otto_.Home(params.action_type != ACTION_HANDS_UP);
+                                // 【语音组合动作】收尾只让腿脚归位站直，手保持用户
+                                // 最后指定的姿势。库 Home(hands_down=true) 会把手
+                                // 强制拉回 45/135，那样"把双手放下来站好"就会被
+                                // 改回中位 —— 不是用户说的话。Home(false) 的
+                                // homes[LH/RH] 取当前位置，正好保持姿势。
+                                const bool home_hands_down =
+                                    is_combo ? false : (params.action_type != ACTION_HANDS_UP);
+                                controller->otto_.Home(home_hands_down);
                                 controller->otto_.EnableServoLimit(kServoLimitDegPerSec);
                             }
                         }
@@ -1468,7 +1521,8 @@ public:
         // 【防重启】10 → 6：队列越深，模型连发时电源连续高负载的时间越长，
         // 电压是逐条累积下跌的。6 格足够正常对话（一般连发 2~4 条），
         // 满了由 EnqueueOrDrop 丢最旧一条，不会阻塞任何调用线程。
-        action_queue_ = xQueueCreate(6, sizeof(OttoActionParams));
+        // 8 格：choreo 一句话最多 8 段，一次入队不会被"丢最旧"截断。
+        action_queue_ = xQueueCreate(8, sizeof(OttoActionParams));
 
         // 【重要】构造函数里【不】做逐舵机归位：
         // 真正启动归位的是 otto_robot.cc 阶段3 的 BootHomeSequence()，
@@ -1697,6 +1751,9 @@ public:
             ESP_LOGW(TAG, "舵机已在待机，跳过关机归位");
             return;
         }
+        // -1. 解除库层手部锁定：关机归位走 MoveSingle 逐路写中位，
+        //     若锁残留会让 Home() 把手留在抬起姿态，断电后姿势难看。
+        otto_.ClearHandPoseLock();
         // 0. 兜底：万一上一次异常流程里 PWM 已被停掉，先恢复再归位，
         //    否则 MoveSingle 写不进舵机，归位会变成空转。幂等，正常路径秒回。
         RestoreServoPwm();
@@ -1743,8 +1800,9 @@ public:
         // 统一动作工具（除了舵机序列外的所有动作）
         mcp_server.AddTool("self.otto.action",
                            "执行【单一】机器人动作。★ 若用户一句话里同时提到手部姿势和身体动作"
-                           "（如「双手放下来前进」「抬起右手来右转」），必须改用 self.otto.combo，"
-                           "不要拆成本工具的两次调用（中间会自动归位，姿势保持不住）。本工具只用于纯动作指令。"
+                           "（如「双手放下来前进」「抬起右手来右转」），必须改用 self.otto.combo；"
+                           "含多个步骤（先…再…然后…）则必须用 self.otto.choreo。"
+                           "不要拆成本工具的多次调用（中间会自动归位，姿势保持不住）。本工具只用于纯动作指令。"
                            "action: 动作名称。direction 有两套语义，务必按动作类型区分："
                            "【步态/腿部】direction: 1=前进/左转/左侧，-1=后退/右转/右侧；walk/turn 请只用 1 或 -1，不要给 0；"
                            "【手部动作】direction: 1=左手，-1=右手，0=双手；用户没说哪只手时必须显式给 0（省略时框架默认 1，会只动左手）。"
@@ -1931,7 +1989,8 @@ public:
         // 又抬起来再走"。这里是一个原子动作单元，姿势全程保持。
         // ============================================================
         mcp_server.AddTool("self.otto.combo",
-                           "按【一句语音指令】同时控制手部姿势和身体动作。凡用户话里同时提到手和动作，必须优先用本工具，不要拆成两次 self.otto.action。"
+                           "按【一句语音指令】同时控制手部姿势和身体动作。凡用户话里同时提到手和【单个】动作，必须用本工具；含多个步骤请改用 self.otto.choreo。"
+                           "★ 固件已在库层锁定手部：24 个官方动作（走/转/跳/摇摆/旋风腿…）都能叠加任意手姿，全过程手不会被自动归位或摆臂带跑。"
                            "pose 手部姿势：neutral(双手回中)、both_down(双手放下/手往下/放下手)、both_up(双手举起/举手)、"
                            "left_up(抬左手/左手往上)、right_up(抬右手/右手往上)、left_down(放左手)、right_down(放右手)、"
                            "left_up_right_down(左手上右手下)、right_up_left_down(右手上左手下)。"
@@ -1939,7 +1998,8 @@ public:
                            "whirlwind_leg、tiptoe_swing、jitter、ascending_turn、crusaito、flapping、lift_left_foot、lift_right_foot、"
                            "stand(只摆姿势不移动/收尾用)。其余官方动作请用 self.otto.action。"
                            "direction: 1=前进/左转，-1=后退/右转，与 self.otto.action 完全一致；steps/speed/amount 同原工具。"
-                           "hold: 1=做完保持姿势不归位，用于一句话里连续多条指令的【前面几条】；0=本条结束站直，【最后一条必须用0】。"
+                           "hold: 1=做完保持姿势、也不归位身体，用于一句话里连续多条指令的【前面几条】；"
+                           "0=【最后一条必须用0】身体归位站直、手保持用户最后指定的姿势（想完全复位手，再单独调 self.otto.action 的 home）。"
                            "★★ 中文指令映射示例（严格照此拆解）★★"
                            "「双手放下来前进」→ pose=both_down, action=walk, direction=1, hold=0；"
                            "「抬起右手来右转」→ pose=right_up, action=turn, direction=-1, hold=0；"
@@ -1987,6 +2047,111 @@ public:
                                return std::string("已执行组合：") + ComboPoseName(pose) +
                                       " + " + act_str +
                                       (hold ? "（保持姿势，等待下一条）" : "（结束站直）");
+                           });
+
+        // ============================================================
+        // 【自然语言编舞】一句话含多个步骤时，用本工具一次性拆成有序段。
+        // 段与段之间自动 hold=1 保持手姿、不归位，最后一段 hold=0 站直。
+        // 相比模型连调多次 combo：不会出现时序错乱、也不会漏掉收尾。
+        // script 在 MCP 回调线程里解析（不进动作结构体，不受 512 字节限制）。
+        // ============================================================
+        mcp_server.AddTool("self.otto.choreo",
+                           "【自然语言编舞】把一句含多个步骤的中文语音指令一次性编成有序动作段，设备按顺序执行，段间保持手姿不归位，最后身体归位站直并保留最终手姿。"
+                           "★ 凡用户一句话里出现「先…再…然后…最后…」「…接着…」「一边…一边…」或多个动作，必须优先用本工具，不要连调多次工具。"
+                           "script: JSON 字符串，格式 {\"segments\":[ {...}, {...} ]}，段数 1~8。"
+                           "每段字段：pose(同 self.otto.combo 的 pose，支持中文别名如 双手放下、抬起右手)、"
+                           "action(同 combo 的 action；纯收尾用 stand)、steps(默认3)、speed(默认700)、direction(默认1)、amount(默认30)。"
+                           "direction: 1=前进/左转，-1=后退/右转。"
+                           "★★ 中文→script 映射示例 ★★"
+                           "「双手放下来前进三步，再抬起右手右转，最后把双手放下站好」→ "
+                           "{\"segments\":[{\"pose\":\"双手放下\",\"action\":\"walk\",\"direction\":1,\"steps\":3},"
+                           "{\"pose\":\"抬起右手\",\"action\":\"turn\",\"direction\":-1},"
+                           "{\"pose\":\"双手放下\",\"action\":\"stand\"}]}；"
+                           "「举着双手跳两下，然后放下手后退」→ "
+                           "{\"segments\":[{\"pose\":\"双手举起\",\"action\":\"jump\",\"steps\":2},"
+                           "{\"pose\":\"双手放下\",\"action\":\"walk\",\"direction\":-1,\"steps\":2}]}；"
+                           "「抬左手走三步，转个圈，把左手放下」→ "
+                           "{\"segments\":[{\"pose\":\"抬左手\",\"action\":\"walk\",\"steps\":3},"
+                           "{\"pose\":\"抬左手\",\"action\":\"turn\",\"direction\":1},"
+                           "{\"pose\":\"neutral\",\"action\":\"stand\"}]}。"
+                           "★ 若用户要的是任意角度的自定义轨迹（如「左手慢慢画个圈同时左脚点地」），"
+                           "改用 self.otto.servo_sequences，腿部角度请限制在 45~135、手部 0~180，避免翻倒。"
+                           "★ 组合动作期间手部由固件层锁定，24 个官方动作都能叠加任意手姿，不会被自动归位冲掉。",
+                           PropertyList({Property("script", kPropertyTypeString,
+                               "{\"segments\":[{\"pose\":\"both_down\",\"action\":\"walk\",\"direction\":1,\"steps\":3},"
+                               "{\"pose\":\"neutral\",\"action\":\"stand\"}]}")}),
+                           [this](const PropertyList& properties) -> ReturnValue {
+                               const std::string script = properties["script"].value<std::string>();
+                               cJSON* root = cJSON_Parse(script.c_str());
+                               if (root == nullptr) {
+                                   return "错误：script 不是合法 JSON，需形如 {\"segments\":[...]}";
+                               }
+                               cJSON* segs = cJSON_GetObjectItem(root, "segments");
+                               if (!cJSON_IsArray(segs)) {
+                                   cJSON_Delete(root);
+                                   return "错误：缺少 segments 数组";
+                               }
+                               const int n = cJSON_GetArraySize(segs);
+                               if (n < 1 || n > 8) {
+                                   cJSON_Delete(root);
+                                   return "错误：段数需在 1~8 之间，句子太长请拆成两次调用";
+                               }
+                               if (is_asleep_) {
+                                   cJSON_Delete(root);
+                                   return "错误：机器人处于软关机，请先喊唤醒词";
+                               }
+
+                               // 不依赖 cJSON_IsString（部分 IDF 版本的 cJSON 没有该宏），
+                               // 直接判 type + valuestring，兼容性最好。
+                               auto get_str = [](cJSON* o, const char* key,
+                                                 const char* def) -> std::string {
+                                   cJSON* v = cJSON_GetObjectItem(o, key);
+                                   return (v != nullptr && v->type == cJSON_String &&
+                                           v->valuestring != nullptr)
+                                              ? std::string(v->valuestring)
+                                              : std::string(def);
+                               };
+                               auto get_int = [](cJSON* o, const char* key, int def) -> int {
+                                   cJSON* v = cJSON_GetObjectItem(o, key);
+                                   return cJSON_IsNumber(v) ? v->valueint : def;
+                               };
+
+                               for (int i = 0; i < n; i++) {
+                                   cJSON* seg = cJSON_GetArrayItem(segs, i);
+                                   if (!cJSON_IsObject(seg)) {
+                                       cJSON_Delete(root);
+                                       return "错误：第 " + std::to_string(i + 1) + " 段不是 JSON 对象";
+                                   }
+                                   const std::string pose_s = get_str(seg, "pose", "neutral");
+                                   const std::string act_s  = get_str(seg, "action", "walk");
+                                   const int pose = ParseComboPose(pose_s);
+                                   if (pose == COMBO_POSE_NONE) {
+                                       cJSON_Delete(root);
+                                       return "错误：第 " + std::to_string(i + 1) +
+                                              " 段 pose 无效：" + pose_s;
+                                   }
+                                   const int action = ParseComboAction(act_s);
+                                   if (action < 0) {
+                                       cJSON_Delete(root);
+                                       return "错误：第 " + std::to_string(i + 1) +
+                                              " 段 action 无效：" + act_s;
+                                   }
+                                   if (pose != COMBO_POSE_NEUTRAL && !has_hands_) {
+                                       cJSON_Delete(root);
+                                       return "错误：本机无手部舵机，pose 只能用 neutral";
+                                   }
+                                   const int hold = (i == n - 1) ? 0 : 1;
+                                   QueueCombo(pose, action,
+                                              get_int(seg, "steps", 3),
+                                              get_int(seg, "speed", 700),
+                                              get_int(seg, "direction", 1),
+                                              get_int(seg, "amount", 30), hold);
+                               }
+                               cJSON_Delete(root);
+                               ESP_LOGI(TAG, "编舞已排队：%d 段，前 %d 段保持姿势，末段站直",
+                                        n, n - 1);
+                               return "已编排 " + std::to_string(n) +
+                                      " 段动作，依次执行，最后自动站直";
                            });
 
 
