@@ -101,6 +101,23 @@ public:
     //    DetachServos() 清零。不影响任何动作逻辑。
     bool IsAttached() const { return servos_attached_; }
 
+    // ============================================================
+    // 【语音组合动作 · 手部姿势锁定】
+    // ------------------------------------------------------------
+    // 开启后，库内所有动作（MoveServos / OscillateServos / Home）都会
+    // 把手部强制保持在指定角度：振荡类动作把振幅置 0、中心设为锁定角，
+    // 姿态类动作把目标角覆写为锁定角。于是"抬着右手前进""双手放下转身"
+    // 这类组合指令不用复刻任何官方轨迹就能精确成立。
+    //
+    // 生命周期：只由 OttoController 在一个 combo / choreo 动作单元内开启，
+    // 动作结束（hold=0）或任何普通动作开始前必须 ClearHandPoseLock()。
+    // 否则后续 HandsUp / HandWave / 闹钟挥手等手部动作会全部失效。
+    // 无手部舵机时 Set 不生效。
+    // ============================================================
+    void SetHandPoseLock(int left_hand_angle, int right_hand_angle);
+    void ClearHandPoseLock();
+    bool IsHandPoseLocked() const { return hand_pose_locked_; }
+
 private:
     Oscillator servo_[SERVO_COUNT];
 
@@ -114,6 +131,12 @@ private:
     bool is_otto_resting_;
     bool has_hands_;  // 是否有手部舵机
     bool servos_attached_ = false;  // 【本次新增】attach 状态标记
+
+    // 【语音组合动作】手部姿势锁定状态（中位 45/135）。
+    // 用类内默认初始化，构造函数不必再写，也不会踩 -Werror=reorder。
+    bool hand_pose_locked_ = false;
+    int  hand_lock_lh_ = 45;
+    int  hand_lock_rh_ = 135;
 
     void Execute(int amplitude[SERVO_COUNT], int offset[SERVO_COUNT], int period,
                  double phase_diff[SERVO_COUNT], float steps);
